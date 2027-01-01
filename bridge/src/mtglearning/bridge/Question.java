@@ -43,7 +43,7 @@ final class Question<T> {
         option.addProperty("id", meanings.size());
         option.addProperty("kind", optionKind);
         // Forge's rules texts end in a full stop, sometimes more than one; an option's text is used inside a sentence.
-        option.addProperty("text", text.replaceAll("[. ]+$", ""));
+        option.addProperty("text", text.replaceAll("[.\\s]+$", ""));
         if (group != null) {
             option.addProperty("group", group);
         }

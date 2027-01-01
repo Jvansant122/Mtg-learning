@@ -47,6 +47,8 @@ class Decision:
     state: dict[str, Any]
     minimum: int = 1
     maximum: int = 1
+    #: The set being drafted or played, or "" when there is no single one.
+    set_code: str = ""
 
     def option(self, option_id: int) -> Option:
         for option in self.options:
@@ -75,7 +77,7 @@ class Decision:
         return asdict(self)
 
     @classmethod
-    def from_json(cls, raw: dict[str, Any]) -> Decision:
+    def from_json(cls, raw: dict[str, Any], set_code: str = "") -> Decision:
         options = tuple(
             Option(
                 id=o["id"],
@@ -94,6 +96,7 @@ class Decision:
             state=raw["state"],
             minimum=raw.get("minimum", 1),
             maximum=raw.get("maximum", 1),
+            set_code=raw.get("set_code", set_code),
         )
 
 
@@ -105,6 +108,8 @@ class Reason:
     about: str
     text: str
     weight: float
+    #: How much of `weight` is knowledge about this set only. The rest is general Magic.
+    from_set: float = 0.0
 
 
 @dataclass(frozen=True)

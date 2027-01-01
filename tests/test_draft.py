@@ -8,7 +8,8 @@ from mtg_learning.draft_bot import draft_bot, main_colors
 
 
 def card(name, rating, colors="G", **more):
-    return creature(2, 2, name=name, rating=rating, colors=list(colors)) | more
+    cost = "".join(f"{{{color}}}" for color in colors)
+    return creature(2, 2, name=name, rating=rating, colors=list(colors), mana_cost=cost) | more
 
 
 class FakeForge:
@@ -59,6 +60,32 @@ def test_basic_lands_go_last():
 def test_main_colors_do_not_depend_on_the_order_of_the_pool():
     pool = [card("a", 60, "W"), card("b", 60, "U"), card("c", 60, "B")]
     assert main_colors(pool) == main_colors(pool[::-1])
+
+
+def test_without_ratings_the_number_of_cards_decides_the_main_colors():
+    pool = [card(f"w{i}", None, "W") for i in range(9)] + [card(f"r{i}", None, "R") for i in range(5)]
+    assert main_colors([card("b", None, "B"), card("g", None, "G"), *pool]) == {"W", "R"}
+
+
+def facts(pack_card, pool):
+    from mtg_learning.draft import pick_decision
+
+    question = pick_decision(0, "TST", 1, len(pool) + 1, [pack_card], pool)
+    return module.features(question, question.options[0], ()).keys()
+
+
+def test_one_color_is_not_two_main_colors_yet():
+    assert "off_colors" not in facts(card("u", 50, "U"), [card("g", 50)])
+    assert "fits_colors" in facts(card("g", 50), [card("g", 50)])
+    assert "off_colors" in facts(card("r", 50, "R"), [card("g", 50), card("u", 50, "U")])
+
+
+def test_a_hybrid_card_needs_only_one_of_its_colors():
+    pool = [card("r", 50, "R"), card("g", 50)]
+    hybrid = card("hybrid", 50, "RW", mana_cost="{1}{R/W}")
+    gold = card("gold", 50, "RW", mana_cost="{R}{W}")
+    assert "fits_colors" in facts(hybrid, pool) and "multicolor" not in facts(hybrid, pool)
+    assert "off_colors" in facts(gold, pool) and "multicolor" in facts(gold, pool)
 
 
 def test_every_weight_can_be_put_into_words():

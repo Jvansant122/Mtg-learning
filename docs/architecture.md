@@ -29,28 +29,54 @@ Both bots are a `LinearPolicy`: each option gets named facts, each fact has a we
 reasons you read are the largest parts of that total, taken at the moment of the pick. So an explanation can be
 unwise, but it cannot be made up. Any stronger bot that replaces this one has to keep that property.
 
+## General Magic and one set
+
+What a bot learns is split in two ([`weights.py`](../src/mtg_learning/weights.py)):
+
+```
+score of an option = sum over its facts of (general weight + this set's weight) x value
+```
+
+The general part is shared by all sets. Each set has its own small part, which says how that set differs, and which is
+the only place for knowledge about single cards. In a set the bot has never trained on, the general part works alone.
+
+It is the same idea as splitting a value into a state part and an advantage part, and it has the same catch: the split
+is not unique, because anything could be moved from one part to the other. Training settles it by letting each set's
+part fade a little after every episode. What helps everywhere survives only in the general part, and across sets the
+differences cancel out. That takes training on several sets at once. From one set alone nobody can tell general Magic
+from that set, so then only the set's own part moves, and the bot cannot get worse at other sets.
+
+Explanations keep the two apart. A reason says how much of it is particular to the set, and `mtgl weights FILE` lists
+what each part has learned.
+
 ## Hidden information
 
 `StateJson.java` is the only place that describes a game to a bot. An opponent's hand and both libraries are counts,
-and face-down cards are shown as face-down. A test plays a game and looks for leaked names.
+and face-down cards are shown as face-down. Numbers can leak as well: a spell that deals damage equal to the mana value
+of your top card would give that card away before it is revealed, so such amounts are left out. Tests play games and look
+for both.
 
 ## Who decides what
 
-`ExternalController.java` extends Forge's AI player. Questions the bot is not asked yet fall through to Forge's AI,
-and each one is counted and reported next to the win rate, because a bot that lets Forge decide would only look good.
-The bot decides: mulligans, all plays, modes, targets, X, extra costs, attacks, blocks, scry, surveil, discards,
-sacrifices and optional effects. Forge's AI still decides:
+Forge asks a player dozens of kinds of questions. `ExternalController.java` passes the ones that matter most to the
+bot: who goes first, mulligans, all plays, modes, targets, how to divide damage, X, extra costs, what to sacrifice,
+discard or tap for a cost, attacks, blocks, scry, surveil, and optional effects. It offers only what can be paid for
+and completed.
+
+`CountedAi.java` lets Forge's AI answer the rest. Each answer is counted and reported next to the win rate, because a
+bot that lets Forge decide would only look good:
 
 | Count | What it covers |
 | --- | --- |
+| `choose_for_effect`, `search` | picking cards or players for an effect, such as searching a library |
 | `combat_damage` | splitting damage between several blockers |
 | `trigger_order` | the order of abilities that trigger together |
-| `choose_for_effect`, `search` | picking cards for an effect, such as searching a library |
-| `pay_to_prevent`, `keyword_cost` | paying a cost that an effect asks for |
-| `replacement_effect`, `number_for_effect`, `binary_for_effect`, `repeatable_modes`, `free_cast`, `copied_spell` | rarer questions |
+| `cost_cards`, `keyword_cost`, `pay_to_prevent` | other costs: cards to exile, counters to remove, "unless you pay" |
+| `replacement_effect`, `free_cast`, `copied_spell` | rarer moments |
+| `other_choice` | naming a color, type or card, a counter to add, piles, votes, the order of cards on a library |
 | `illegal_attack`, `illegal_block` | the bot's answer broke a rule, so Forge chose instead |
 
-Not counted: which lands to tap for mana, and a few rare questions such as naming a card. Forge's AI makes those too.
+Not counted: which lands to tap for mana, and a few very rare questions. Forge's AI makes those too.
 
 ## Things to know before you change something
 
@@ -60,5 +86,7 @@ Not counted: which lands to tap for mana, and a few rare questions such as namin
   computer can change its mind.
 - **Forge's AI copies games and thinks on other threads.** `botDecides()` keeps those away from the bot.
 - **With two players, Forge does not check whether blocks are legal.** The bridge does.
-- **Long games are draws.** By default a game ends after 50 turns, counting both players' turns.
-- **Forge's AI is the plain one.** Its optional look-ahead modes are off. Say so next to any win rate.
+- **Long games are draws.** By default a game ends after 50 turns, counting both players' turns (`TurnLimit.java`).
+- **Forge's AI plays without look-ahead here.** In Forge's own app the AI also tries out its plays with simulated
+  games, and that is on by default. Here it is off, because it is much slower. So a win rate against `forge` is not a
+  win rate against the opponent you know from the app. `mtgl evaluate` says so too.

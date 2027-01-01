@@ -1,8 +1,21 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
+from contextlib import contextmanager
+
 import pytest
 
 from mtg_learning.arena import Score, matchups, win_rate_interval
 from mtg_learning.forge import GameResult
+
+
+class FakeEngines:
+    """One pretend engine for everybody."""
+
+    def __init__(self):
+        self.forge = FakeForge()
+
+    @contextmanager
+    def borrow(self):
+        yield self.forge
 
 
 class FakeForge:
@@ -19,7 +32,7 @@ class FakeForge:
 
 
 def test_each_pair_of_decks_is_played_both_ways_round():
-    games = list(matchups(FakeForge(), "TST", 4, seed=10))
+    games = list(matchups(FakeEngines(), "TST", 4, seed=10))
     assert [(g.bot_deck[0]["name"], g.opponent_deck[0]["name"], g.bot_seat) for g in games] == [
         ("deck 1", "deck 2", 0),
         ("deck 2", "deck 1", 1),
@@ -30,9 +43,9 @@ def test_each_pair_of_decks_is_played_both_ways_round():
 
 
 def test_drafts_again_when_the_decks_run_out():
-    forge = FakeForge()
-    assert len(list(matchups(forge, "TST", 10, seed=10))) == 10
-    assert forge.drafts == [10, 18]
+    engines = FakeEngines()
+    assert len(list(matchups(engines, "TST", 10, seed=10))) == 10
+    assert engines.forge.drafts == [10, 18]
 
 
 @pytest.mark.parametrize(

@@ -8,12 +8,11 @@ import com.google.gson.JsonObject;
 
 import forge.ai.ComputerUtilMana;
 import forge.game.Game;
+import forge.game.GameEntity;
 import forge.game.card.Card;
-import forge.game.card.CardView;
 import forge.game.combat.Combat;
 import forge.game.phase.PhaseHandler;
 import forge.game.player.Player;
-import forge.game.player.PlayerView;
 import forge.game.spellability.SpellAbilityStackInstance;
 import forge.game.zone.ZoneType;
 
@@ -50,9 +49,30 @@ final class StateJson {
 
     /** The card as the viewer sees it. */
     static JsonObject card(final Card card, final Player viewer) {
-        final CardView view = card.getView();
-        final PlayerView eyes = viewer.getView();
-        return !card.isFaceDown() || view.canFaceDownBeShownTo(eyes) ? CardJson.ofGame(card) : CardJson.faceDown(card);
+        final JsonObject json = hidden(card, viewer) ? CardJson.faceDown(card)
+                : card.isFaceDown() ? CardJson.ownFaceDown(card) : CardJson.ofGame(card);
+        json.addProperty("id", id(card, viewer));
+        final GameEntity holder = card.getEntityAttachedTo();
+        if (holder instanceof Card other) {
+            json.addProperty("attached_to", id(other, viewer));
+        }
+        return json;
+    }
+
+    static String name(final Card card, final Player viewer) {
+        return card(card, viewer).get("name").getAsString();
+    }
+
+    private static boolean hidden(final Card card, final Player viewer) {
+        return card.isFaceDown() && !card.getView().canFaceDownBeShownTo(viewer.getView());
+    }
+
+    /**
+     * What the viewer can call this card. Forge's own number stays with a card from zone to zone, so for a hidden card
+     * it could give away which one it is. Those go by when they entered their zone, as a negative number.
+     */
+    static int id(final Card card, final Player viewer) {
+        return hidden(card, viewer) ? (int) -card.getGameTimestamp() : card.getId();
     }
 
     private static JsonObject side(final Player player, final Player viewer) {
@@ -87,7 +107,7 @@ final class StateJson {
             json.addProperty("mine", viewer.equals(item.getActivatingPlayer()));
             final Card source = item.getSourceCard();
             json.add("card", card(source, viewer));
-            if (!source.isFaceDown()) {
+            if (!source.isFaceDown() && !Effects.tellsHiddenCards(item.getSpellAbility())) {
                 json.addProperty("text", item.getStackDescription());
             }
             items.add(json);
@@ -99,11 +119,11 @@ final class StateJson {
         final JsonArray attackers = new JsonArray();
         for (final Card attacker : combat.getAttackers()) {
             final JsonObject json = new JsonObject();
-            json.addProperty("id", attacker.getId());
+            json.addProperty("id", id(attacker, viewer));
             json.addProperty("mine", viewer.equals(attacker.getController()));
-            json.addProperty("attacking", String.valueOf(combat.getDefenderByAttacker(attacker)));
+            json.addProperty("at_player", combat.getDefenderByAttacker(attacker) instanceof Player);
             final JsonArray blockers = new JsonArray();
-            combat.getBlockers(attacker).forEach(blocker -> blockers.add(blocker.getId()));
+            combat.getBlockers(attacker).forEach(blocker -> blockers.add(id(blocker, viewer)));
             json.add("blocked_by", blockers);
             attackers.add(json);
         }

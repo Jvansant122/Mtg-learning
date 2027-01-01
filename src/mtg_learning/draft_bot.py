@@ -7,15 +7,20 @@ weight's sign turns out to be after training.
 
 from __future__ import annotations
 
+import re
 from collections import Counter
 from typing import Any
 
 from .contract import Decision, Option
-from .policy import Features, LinearPolicy
+from .policy import LinearPolicy
+from .weights import CARD, Features, Weights
 
+COLORS = set("WUBRG")
 #: Creature count and plays per mana value that a typical 23-spell limited deck wants.
 WANTED_CREATURES = 15
 WANTED_CURVE = {1: 1, 2: 6, 3: 5, 4: 4, 5: 3, 6: 2}
+#: What a card without a rating counts for when the bot looks for its strongest colors.
+ASSUMED_RATING = 50
 #: Picks after which the bot treats its two best colors as settled.
 COLORS_SETTLED_AT = 18
 
@@ -46,12 +51,22 @@ PHRASES = {
 }
 
 
+def mana_symbols(card: dict[str, Any]) -> list[set[str]]:
+    """The colored symbols in a card's cost, each as the colors that can pay for it.
+
+    A hybrid symbol such as {R/W} can be paid with either color, and {2/W} with any mana at all.
+    """
+    symbols = [set(s.split("/")) for s in re.findall(r"{([^}]+)}", card.get("mana_cost", ""))]
+    return [s & COLORS for s in symbols if s & COLORS and not any(part.isdigit() for part in s)]
+
+
 def main_colors(pool: list[dict[str, Any]]) -> set[str]:
     """The two colors with the most rated strength in the pool."""
     strength: Counter[str] = Counter()
     for card in pool:
         for color in card.get("colors", []):
-            strength[color] += max(0.0, (card.get("rating") or 30) - 30)
+            rating = card.get("rating")
+            strength[color] += max(0.0, (ASSUMED_RATING if rating is None else rating) - 30)
     # Sorted by name first, so that equal strengths always give the same answer.
     return {color for color, _ in sorted(sorted(strength.items()), key=lambda item: -item[1])[:2]}
 
@@ -60,26 +75,25 @@ def features(decision: Decision, option: Option, picked: tuple[int, ...]) -> Fea
     card = option.card
     pool: list[dict[str, Any]] = decision.state["pool"]
     settled = min(1.0, len(pool) / COLORS_SETTLED_AT)
-    colors = set(card.get("colors", []))
     mana_value = card.get("mana_value", 0)
-    out: Features = {}
-
     if card.get("is_basic"):
         return {"basic_land": 1.0}
+    out: Features = {CARD + card["name"]: 1.0}
     if card.get("rating") is None:
         out["unrated"] = 1.0
     else:
         out["rating"] = round(max(0.0, card["rating"]) / 10, 2)
 
-    if not colors:
+    symbols = mana_symbols(card)
+    if not symbols:
         out["colorless"] = 1.0
     elif pool:
         mine = main_colors(pool)
-        if colors <= mine:
+        if all(s & mine for s in symbols):
             out["fits_colors"] = round(settled, 2)
-        else:
+        elif len(mine) == 2:
             out["off_colors"] = round(settled, 2)
-    if len(colors) > 1:
+    if symbols and not set.intersection(*symbols):
         out["multicolor"] = 1.0
 
     if card.get("is_land"):
@@ -98,6 +112,12 @@ def features(decision: Decision, option: Option, picked: tuple[int, ...]) -> Fea
 
 
 def draft_bot(
-    name: str = "draft-linear", *, temperature: float = 0.0, seed: int | None = None
+    weights: Weights | None = None,
+    *,
+    name: str = "draft-linear",
+    temperature: float = 0.0,
+    seed: int | None = None,
 ) -> LinearPolicy:
-    return LinearPolicy(name, features, WEIGHTS, PHRASES, temperature=temperature, seed=seed)
+    """The drafting bot, with the hand-set weights unless it is given others."""
+    weights = weights or Weights(WEIGHTS)
+    return LinearPolicy(name, features, weights, PHRASES, temperature=temperature, seed=seed)

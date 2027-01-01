@@ -16,7 +16,7 @@ def creature(power: int, toughness: int, *keywords: str, id: int = 0, **more: An
         "toughness": toughness,
         "damage": 0,
         "mana_value": power,
-        "mana_cost": "G",
+        "mana_cost": "{G}",
         "keywords": list(keywords),
         "type_line": "Creature",
         "is_creature": True,

@@ -6,21 +6,37 @@ from __future__ import annotations
 import argparse
 import sys
 from pathlib import Path
+from statistics import mean
 
+from . import draft_bot as draft_bot_module
+from . import play_bot as play_bot_module
 from . import records
-from .arena import MakeBot, evaluate, train_draft, train_play
+from .arena import (
+    Engines,
+    MakeBot,
+    compare_drafters,
+    evaluate,
+    mean_interval,
+    train_draft,
+    train_play,
+)
 from .baselines import RandomBot, RatingDrafter
 from .contract import Bot
 from .draft import SEATS, build_deck, run_draft
 from .draft_bot import draft_bot
 from .forge import Forge, ForgeError, Seat
 from .play_bot import play_bot
-from .policy import LinearPolicy
 from .setup_forge import Install, SetupError, set_up
 from .training import Reinforce
 from .transcript import transcript
+from .weights import CARD, Weights, WeightsError
 
 DEFAULT_SET = "FDN"
+SET = {"default": DEFAULT_SET, "help": f"set code to draft (default {DEFAULT_SET})"}
+PLAYERS = {"choices": ["forge", "handset", "random"], "default": "forge"}
+#: Far from where training starts, so that a bot is not measured on the drafts it learned from.
+EVALUATION_SEED = 1_000_000
+WHO = "Forge's AI, our playing bot with its hand-set weights, or random play"
 
 
 def main(arguments: list[str] | None = None) -> int:
@@ -31,7 +47,7 @@ def main(arguments: list[str] | None = None) -> int:
             stream.reconfigure(encoding="utf-8", errors="replace")
     try:
         options.run(options)
-    except (SetupError, ForgeError, FileNotFoundError) as error:
+    except (SetupError, ForgeError, WeightsError, FileNotFoundError) as error:
         print(f"mtgl: {error}", file=sys.stderr)
         return 1
     except BrokenPipeError:
@@ -49,8 +65,9 @@ def parser() -> argparse.ArgumentParser:
     command = commands.add_parser(
         "run", help="draft, build decks and play one game, recording every decision"
     )
-    common(command)
-    command.add_argument("--opponent", choices=["forge", "self", "random"], default="forge")
+    command.add_argument("--set", **SET)
+    command.add_argument("--seed", type=int, default=1)
+    command.add_argument("--opponent", **PLAYERS, help=f"who to play against: {WHO}")
     command.add_argument("--play-weights", type=Path, help="weights for the playing bot")
     command.add_argument("--draft-weights", type=Path, help="weights for the drafting bot")
     command.add_argument("--out", type=Path, default=Path("runs/latest.jsonl"))
@@ -62,54 +79,89 @@ def parser() -> argparse.ArgumentParser:
     command.add_argument("--all", action="store_true", help="also show when the bot simply passed")
     command.set_defaults(run=show)
 
-    command = commands.add_parser("evaluate", help="play many games and report the win rate")
-    common(command)
-    command.add_argument("--games", type=int, default=40)
-    command.add_argument("--workers", type=int, default=2, help="Forge processes to run side by side")
-    command.add_argument("--bot", choices=["linear", "random"], default="linear")
-    command.add_argument("--weights", type=Path, help="weights for the playing bot")
-    command.add_argument("--opponent", choices=["forge", "self", "random"], default="forge")
-    command.set_defaults(run=run_evaluation)
+    command = commands.add_parser("evaluate", help="measure a bot over many games")
+    what = command.add_subparsers(required=True, metavar="WHAT")
+    play = what.add_parser(
+        "play", help="the playing bot's win rate, with each pair of decks played both ways"
+    )
+    play.add_argument("--set", **SET)
+    play.add_argument("--games", type=int, default=40)
+    play.add_argument("--opponent", **PLAYERS, help=f"who to play against: {WHO}")
+    play.add_argument("--random", action="store_true", help="measure a bot that plays at random instead")
+    play.set_defaults(run=evaluate_play)
+    draft = what.add_parser("draft", help="how the drafting bot's decks do next to the hand-set drafter's")
+    draft.add_argument("--set", **SET)
+    draft.add_argument("--drafts", type=int, default=20)
+    draft.add_argument("--pilot", **PLAYERS, help=f"who plays the decks out: {WHO}")
+    draft.set_defaults(run=evaluate_draft)
+    for command in (play, draft):
+        many_games(command, EVALUATION_SEED)
+        command.add_argument("--weights", type=Path, help="the bot's weights (default: the hand-set ones)")
 
-    command = commands.add_parser("train", help="improve a bot's weights by playing")
-    command.add_argument("what", choices=["play", "draft"])
-    common(command)
-    command.add_argument("--episodes", type=int, default=100, help="games (play) or drafts (draft)")
-    command.add_argument("--opponent", choices=["forge", "self"], default="forge", help="for play only")
-    command.add_argument("--learning-rate", type=float, default=0.1)
-    command.add_argument("--temperature", type=float, default=1.0, help="how much the bot experiments")
-    command.add_argument("--weights", type=Path, help="weights to start from")
-    command.add_argument("--out", type=Path, help="where to save (default data/weights/WHAT.json)")
-    command.set_defaults(run=train)
+    command = commands.add_parser("train", help="improve a bot's weights from results")
+    what = command.add_subparsers(required=True, metavar="WHAT")
+    play = what.add_parser("play", help="the playing bot; one game at a time")
+    play.add_argument("--opponent", **PLAYERS, help=f"who to play against: {WHO}")
+    play.add_argument("--episodes", type=int, default=200, help="games to learn from")
+    play.add_argument("--out", type=Path, default=Path("data/weights/play.json"))
+    play.set_defaults(run=learn_to_play)
+    draft = what.add_parser("draft", help="the drafting bot; one draft and seven games at a time")
+    draft.add_argument("--pilot", **PLAYERS, help=f"who plays the decks out: {WHO}")
+    draft.add_argument("--episodes", type=int, default=50, help="drafts to learn from")
+    draft.add_argument("--out", type=Path, default=Path("data/weights/draft.json"))
+    draft.set_defaults(run=learn_to_draft)
+    for command in (play, draft):
+        command.add_argument(
+            "--set",
+            nargs="+",
+            default=[DEFAULT_SET],
+            metavar="SET",
+            help="set codes; one set teaches only about that set, several also teach general Magic",
+        )
+        many_games(command, seed=1)
+        command.add_argument("--learning-rate", type=float, default=0.1)
+        command.add_argument("--temperature", type=float, default=1.0, help="how much the bot experiments")
+        command.add_argument("--weights", type=Path, help="weights to start from")
+
+    command = commands.add_parser("weights", help="show what a bot has learned, in general and per set")
+    command.add_argument("file", type=Path)
+    command.add_argument("--top", type=int, default=10, help="how many lines per part")
+    command.set_defaults(run=show_weights)
     return top
 
 
-def common(command: argparse.ArgumentParser) -> None:
-    command.add_argument("--set", default=DEFAULT_SET, help=f"set code to draft (default {DEFAULT_SET})")
-    command.add_argument("--seed", type=int, default=1)
+def many_games(command: argparse.ArgumentParser, seed: int) -> None:
+    command.add_argument("--seed", type=int, default=seed)
+    command.add_argument("--workers", type=int, default=2, help="Forge processes to run side by side")
 
 
-def with_weights(bot: LinearPolicy, weights: Path | None) -> LinearPolicy:
-    if weights is not None:
-        bot.load(weights)
-    return bot
+def weights(start: dict[str, float], file: Path | None) -> Weights:
+    """The hand-set weights, or the ones in a file."""
+    result = Weights(start)
+    if file is not None:
+        result.load(file)
+        unknown = sorted(result.general.keys() - start.keys())
+        if start and unknown:
+            raise WeightsError(f"{file} is not for this bot, which does not know {', '.join(unknown[:3])}")
+    return result
 
 
-def opponent_maker(name: str, weights: Path | None) -> MakeBot | None:
-    """None stands for Forge's own AI."""
-    if name == "random":
-        return lambda seed: RandomBot(seed=seed)
-    if name == "self":
-        return lambda _: with_weights(play_bot("play-linear (opponent)"), weights)
-    return None
+def player(name: str) -> MakeBot | None:
+    """Makes opponents and pilots by name. None stands for Forge's own AI."""
+    makers: dict[str, MakeBot | None] = {
+        "forge": None,
+        "handset": lambda _: play_bot(name="hand-set bot"),
+        "random": lambda seed: RandomBot(seed=seed),
+    }
+    return makers[name]
 
 
 def run(options: argparse.Namespace) -> None:
-    drafter = with_weights(draft_bot(), options.draft_weights)
+    drafter = draft_bot(weights(draft_bot_module.WEIGHTS, options.draft_weights))
     # The rest of the table takes the best rated card, which keeps the draft honest without more bots.
     table: list[Bot] = [drafter, *(RatingDrafter() for _ in range(SEATS - 1))]
-    player = with_weights(play_bot(), options.play_weights)
-    make_opponent = opponent_maker(options.opponent, options.play_weights)
+    bot = play_bot(weights(play_bot_module.WEIGHTS, options.play_weights))
+    make_opponent = player(options.opponent)
     opponent = make_opponent(options.seed) if make_opponent else None
     with Forge(Install.default()) as forge, records.Recorder(options.out) as recorder:
         print(f"Drafting {options.set} with {SEATS} seats...")
@@ -119,10 +171,11 @@ def run(options: argparse.Namespace) -> None:
         print("Playing...")
         result = forge.play(
             [
-                Seat(player.name, mine, player),
+                Seat(bot.name, mine, bot),
                 Seat(opponent.name if opponent else "forge-ai", theirs, opponent),
             ],
             options.seed,
+            set_code=options.set,
             recorder=recorder,
         )
     won = {None: "It was a draw", 0: "The bot won", 1: "The bot lost"}[result.winner]
@@ -136,46 +189,79 @@ def show(options: argparse.Namespace) -> None:
         print(line)
 
 
-def run_evaluation(options: argparse.Namespace) -> None:
-    if options.bot == "random":
-
-        def make_bot(seed: int) -> Bot:
-            return RandomBot(seed=seed)
-    else:
-
-        def make_bot(seed: int) -> Bot:
-            return with_weights(play_bot(), options.weights)
-
-    score = evaluate(
-        Install.default(),
-        make_bot,
-        opponent_maker(options.opponent, options.weights),
-        options.set,
-        options.games,
-        options.seed,
-        workers=options.workers,
-        say=lambda text: print(text, file=sys.stderr),
-    )
-    print(f"{options.bot} against {options.opponent}, {options.set}")
+def evaluate_play(options: argparse.Namespace) -> None:
+    learned = weights(play_bot_module.WEIGHTS, options.weights)
+    make_bot = player("random") if options.random else lambda _: play_bot(learned)
+    with Engines(Install.default(), options.workers) as engines:
+        for score in evaluate(
+            engines, make_bot, player(options.opponent), options.set, options.games, options.seed
+        ):
+            so_far = f"{score.wins} won, {score.losses} lost, {score.draws} drawn"
+            print(f"{score.games}/{options.games}: {so_far}", file=sys.stderr)
+    print(f"{'random' if options.random else 'playing bot'} against {options.opponent}, {options.set}")
     print(score.describe())
+    if options.opponent == "forge":
+        print("This is Forge's AI without look-ahead, which is weaker than the one in Forge's own app.")
 
 
-def train(options: argparse.Namespace) -> None:
-    make = play_bot if options.what == "play" else draft_bot
-    policy = with_weights(make(temperature=options.temperature, seed=options.seed), options.weights)
-    trainer = Reinforce(policy, learning_rate=options.learning_rate)
-    out = options.out or Path("data/weights") / f"{options.what}.json"
-    with Forge(Install.default()) as forge:
-        if options.what == "play":
-            make_opponent = opponent_maker(options.opponent, options.weights)
-            opponent = make_opponent(options.seed) if make_opponent else None
-            rewards = train_play(forge, trainer, opponent, options.set, options.episodes, options.seed)
-        else:
-            rewards = train_draft(forge, trainer, options.set, options.episodes, options.seed)
-        for number, reward in enumerate(rewards, start=1):
-            print(f"{number}/{options.episodes}: reward {reward:+.2f}, average {trainer.average_reward:+.2f}")
-            policy.save(out)
-    print(f"Saved the weights to {out}.")
+def evaluate_draft(options: argparse.Namespace) -> None:
+    drafters = [draft_bot(weights(draft_bot_module.WEIGHTS, options.weights)), draft_bot()]
+    results = []
+    with Engines(Install.default(), options.workers) as engines:
+        for pair in compare_drafters(
+            engines, drafters, player(options.pilot), options.set, options.drafts, options.seed
+        ):
+            results.append(pair)
+            print(f"{len(results)}/{options.drafts}", file=sys.stderr)
+    for title, scores in zip(("this drafter", "hand-set drafter"), zip(*results, strict=True), strict=True):
+        print(f"{title}: its decks won {(1 + mean(scores)) / 2:.0%} of their games")
+    low, high = mean_interval([(a - b) / 2 for a, b in results])
+    print(f"difference in the same drafts: {low:+.0%} to {high:+.0%} (95% interval, {len(results)} drafts)")
+
+
+def learn_to_play(options: argparse.Namespace) -> None:
+    learn(options, play_bot_module.WEIGHTS, train_play, player(options.opponent))
+
+
+def learn_to_draft(options: argparse.Namespace) -> None:
+    learn(options, draft_bot_module.WEIGHTS, train_draft, player(options.pilot))
+
+
+def learn(options: argparse.Namespace, start: dict[str, float], train, other: MakeBot | None) -> None:
+    trainer = Reinforce(
+        weights(start, options.weights),
+        learn_general=len(set(options.set)) > 1,
+        learning_rate=options.learning_rate,
+    )
+    with Engines(Install.default(), options.workers) as engines:
+        lessons = train(
+            engines,
+            trainer,
+            other,
+            options.set,
+            options.episodes,
+            options.seed,
+            temperature=options.temperature,
+        )
+        for number, lesson in enumerate(lessons, start=1):
+            average = trainer.average_reward[lesson.set_code]
+            print(
+                f"{number}/{options.episodes} {lesson.set_code}: reward {lesson.reward:+.2f}, "
+                f"average {average:+.2f}",
+                flush=True,
+            )
+            trainer.weights.save(options.out)
+    print(f"Saved the weights to {options.out}.")
+
+
+def show_weights(options: argparse.Namespace) -> None:
+    learned = weights({}, options.file)
+    parts = [("General Magic", learned.general)]
+    parts += [(f"Particular to {code}", part) for code, part in sorted(learned.by_set.items())]
+    for title, part in parts:
+        print(f"{title} ({len(part)} weights)")
+        for name, value in sorted(part.items(), key=lambda item: -abs(item[1]))[: options.top]:
+            print(f"  {value:+.2f}  {name.removeprefix(CARD)}")
 
 
 if __name__ == "__main__":

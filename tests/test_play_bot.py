@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
+from dataclasses import replace
+
 import pytest
 from helpers import creature, decision, land, state, texts
 
@@ -28,6 +30,10 @@ def test_every_weight_can_be_put_into_words():
         (creature(1, 1, "Deathtouch"), creature(6, 6), (True, True)),
         (creature(6, 6), creature(1, 1, "Indestructible"), (False, False)),
         (creature(3, 3, damage=1), creature(2, 2), (True, True)),
+        (creature(3, 4), creature(2, 2, "Double Strike"), (True, True)),
+        (creature(3, 4), creature(2, 4, "Double Strike"), (True, False)),
+        (creature(2, 2, "First Strike"), creature(2, 2, "Double Strike"), (True, True)),
+        (creature(1, 1, "Deathtouch", "First Strike"), creature(6, 6), (False, True)),
     ],
 )
 def test_who_dies_in_a_fight(one, other, outcome):
@@ -66,6 +72,11 @@ def test_bottoms_a_spell_when_short_on_lands_and_a_land_when_flooded():
     assert bottom(7) == ["Forest"]
 
 
+def test_prefers_to_go_first():
+    options = [Option(0, "draw", "second"), Option(1, "play", "first")]
+    assert choose(decision("play_or_draw", options)) == ["first"]
+
+
 # ---- Priority ----
 
 
@@ -90,10 +101,53 @@ def test_does_not_aim_removal_at_its_own_side():
     assert turn(bolt) == "bolt"
 
 
+def why(*plays, **more):
+    """The words for the strongest play on offer, whether it was made or not."""
+    options = [Option(0, "pass", "pass")]
+    options += [Option(i, kind, text, data=data) for i, (text, kind, data) in enumerate(plays, start=1)]
+    reasons = play_bot().choose(decision("priority", options, state(**more))).explanation.reasons
+    return [r.text for r in reasons]
+
+
+def test_sweeps_the_board_only_when_that_hurts_the_opponent_more():
+    def sweep(mine, theirs):
+        return play("wrath", effect="DestroyAll", harmful=True, hits_mine=mine, hits_theirs=theirs)
+
+    assert turn(sweep(1, 3)) == "wrath"
+    assert turn(sweep(1, 1)) == "pass"
+    assert "it could only hurt my own side right now" not in why(sweep(1, 1))
+    assert "it could only hurt my own side right now" in why(sweep(1, 0))
+    assert "there is nothing for it to hit right now" in why(sweep(0, 0))
+
+
+def test_does_not_mistake_a_drawback_for_removal():
+    mill = play("mill", effect="Mill", harmful=True, hits_mine=1, hits_theirs=0)
+    edict = play("edict", effect="Sacrifice", harmful=True, hits_mine=0, hits_theirs=1)
+    removal = "it can hit something on my opponent's side"
+    assert removal not in why(mill)
+    assert removal in why(edict)
+
+
+def test_counts_the_mana_that_is_really_paid():
+    flashback = play("again", effect="Draw", mana=4, card={"mana_value": 1, "type_line": "Sorcery"})
+    assert "it uses 100% of my available mana" in why(flashback, mana=4)
+    x_spell = play("x", card={"mana_value": 1, "mana_cost": "{X}{R}", "type_line": "Sorcery"}, mana=1)
+    assert not any("available mana" in reason for reason in why(x_spell, mana=5))
+
+
 def test_keeps_combat_tricks_for_combat():
     trick = play("growth", effect="Pump", harmful=False, targets_mine=1, targets_theirs=0)
+    fight = {"combat": [{"id": 1}]}
     assert turn(trick) == "pass"
-    assert turn(trick, phase="COMBAT_DECLARE_BLOCKERS", combat=[{"id": 1}]) == "growth"
+    assert turn(trick, phase="COMBAT_DECLARE_ATTACKERS", **fight) == "pass"
+    assert not any("none right now" in r for r in why(trick, phase="COMBAT_DECLARE_ATTACKERS", **fight))
+    assert turn(trick, phase="COMBAT_DECLARE_BLOCKERS", **fight) == "growth"
+
+
+def test_casts_a_slow_trick_before_attacking():
+    rally = play("rally", effect="PumpAll", card={"mana_value": 2, "type_line": "Sorcery"})
+    assert turn(rally, my_board=[creature(2, 2)]) == "rally"
+    assert turn(rally, my_board=[creature(2, 2, tapped=True)]) == "pass"
 
 
 def test_saves_its_mana_for_the_main_phase():
@@ -118,6 +172,40 @@ def test_aims_harm_at_the_opponent_and_help_at_itself():
 def test_prefers_a_target_that_the_damage_kills():
     big, small = creature(4, 5, name="big"), creature(3, 3, name="small")
     assert targets(True, (big, False), (small, False), damage=3) == ["small"]
+
+
+def test_damage_does_not_kill_what_is_indestructible():
+    bear, golem = creature(2, 2, name="bear"), creature(2, 2, "Indestructible", name="golem", mana_value=6)
+    assert targets(True, (golem, False), (bear, False), damage=2) == ["bear"]
+
+
+def shares(left, harmful=True, **target):
+    options = [
+        Option(
+            i,
+            "share",
+            str(i + 1),
+            data={"value": i + 1, "left": left, "harmful": harmful, "damage": (i + 1) * harmful} | target,
+        )
+        for i in range(left)
+    ]
+    return choose(decision("share", options, state(their_life=3)))
+
+
+def test_gives_each_target_what_is_enough_and_keeps_the_rest():
+    assert shares(5, card=creature(2, 2)) == ["2"]
+    assert shares(5) == ["3"]
+    assert shares(2, card=creature(4, 4)) == ["2"]
+    assert shares(3, harmful=False, card=creature(1, 1)) == ["3"]
+
+
+def test_only_pays_an_extra_cost_that_takes_no_card():
+    def extra(cost):
+        question = decision("optional_cost", [Option(0, "optional_cost", "x", data={"cost": cost})], state())
+        return choose(replace(question, minimum=0))
+
+    assert extra("{4}") == ["x"]
+    assert extra("Sacrifice an artifact, enchantment or token") == []
 
 
 # ---- Combat ----
@@ -187,6 +275,42 @@ def test_throws_a_creature_in_the_way_rather_than_die():
     assert blocks([creature(1, 1, id=1, name="elf")], [attacker], my_life=3) == ["elf x ogre"]
 
 
+def test_blocks_the_attacker_that_would_kill():
+    bear = creature(2, 2, id=1, name="bear")
+    big, small = creature(4, 4, id=8, name="big"), creature(1, 1, id=9, name="small")
+    assert blocks([bear], [small, big], my_life=4) == ["bear x big"]
+    assert blocks([bear], [small, big], my_life=20) == ["bear x small"]
+
+
+def test_blocks_twice_when_one_block_is_not_enough_and_not_at_all_when_nothing_helps():
+    elves = [creature(1, 1, id=i, name=f"elf {i}") for i in (1, 2)]
+    ogres = [creature(3, 3, id=i, name=f"ogre {i}") for i in (7, 8, 9)]
+    assert len(blocks(elves, ogres, my_life=4)) == 2
+    assert blocks(elves, ogres, my_life=3) == []
+
+
+def test_knows_that_trample_gets_past_a_small_blocker():
+    attacker = creature(5, 5, "Trample", id=9, name="beast")
+    assert blocks([creature(1, 1, id=1, name="elf")], [attacker], my_life=4) == []
+    assert blocks([creature(0, 2, id=1, name="wall")], [attacker], my_life=4) == ["wall x beast"]
+
+
+def test_two_blockers_are_not_three():
+    ogre = creature(3, 3, id=1, name="ogre")
+
+    def gang(count, *keywords):
+        elves = [creature(1, 1, id=10 + i) for i in range(count)]
+        options = [
+            Option(0, "attack", "ogre", data={"card": ogre, "can_be_blocked_by": [e["id"] for e in elves]})
+        ]
+        question = decision("attack", options, state(my_board=[ogre], their_board=elves), minimum=0)
+        return "attack_gang_block" in module.features(question, options[0], ())
+
+    assert not gang(3)
+    ogre["damage"] = 1
+    assert gang(2)
+
+
 def test_blocks_an_attacker_that_needs_two_blockers_with_two_or_not_at_all():
     giants = [creature(4, 4, id=i, name=f"giant {i}") for i in (1, 2)]
     attacker = creature(3, 3, "Menace", id=9, name="ogre")
@@ -199,5 +323,5 @@ def test_every_kind_of_decision_has_an_answer():
         options = [Option(0, "yes", "a", data={"value": 1, "card": creature(1, 1), "lands": 3})]
         if kind in {"attack", "block"}:
             continue
-        options[0].data.update(mine=True, attacker=creature(1, 1), can_be_blocked_by=[])
+        options[0].data.update(mine=True, left=1)
         assert choose(decision(kind, options, state())) == ["a"]

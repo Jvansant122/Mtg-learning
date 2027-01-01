@@ -56,7 +56,7 @@ class Forge:
     """A running Forge engine. Use it as a context manager, so that the process always ends."""
 
     def __init__(
-        self, install: Install, *, name: str = "bridge", silence_limit: float = 120.0, memory: str = "2g"
+        self, install: Install, *, name: str = "bridge", silence_limit: float = 300.0, memory: str = "1g"
     ) -> None:
         """`name` names the log file. Engines that run side by side need different ones."""
         install.check()
@@ -67,6 +67,10 @@ class Forge:
             [
                 install.java,
                 f"-Xmx{memory}",
+                # Forge asks for full memory clean-ups during a game; ignoring that makes games faster. The
+                # serial collector keeps engines that run side by side from fighting over the processor.
+                "-XX:+DisableExplicitGC",
+                "-XX:+UseSerialGC",
                 "-Dfile.encoding=UTF-8",
                 "-cp",
                 install.classpath,
@@ -106,11 +110,16 @@ class Forge:
         seats: list[Seat],
         seed: int,
         *,
+        set_code: str = "",
         max_turns: int = 50,
         recorder: Recorder | None = None,
         on_choice: Callable[[Bot, Decision, Choice], None] | None = None,
     ) -> GameResult:
-        """Plays one game. `max_turns` counts both players' turns; a longer game is a draw."""
+        """Plays one game. `max_turns` counts both players' turns; a longer game is a draw.
+
+        `set_code` tells the bots which set the decks come from, so that they can use what they know
+        about it. Leave it out for decks of mixed sets.
+        """
         bots: Mapping[int, Bot] = {i: seat.bot for i, seat in enumerate(seats) if seat.bot is not None}
         setup = [
             {
@@ -125,7 +134,7 @@ class Forge:
         while True:
             message = self._receive()
             if message["type"] == "decision":
-                decision = Decision.from_json(message["decision"])
+                decision = Decision.from_json(message["decision"], set_code)
                 bot = bots[decision.seat]
                 choice = bot.choose(decision)
                 decision.check(choice.picks)

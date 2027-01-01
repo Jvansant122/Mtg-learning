@@ -64,12 +64,19 @@ def explain(event: Event) -> Iterator[str]:
         if len(taken) > 1 or about not in taken:
             yield f"    About {shorten(about, LONGEST_NAME)}:"
         for reason in reasons:
-            yield f"    {reason['weight']:+.1f}  {reason['text']}"
+            yield f"    {reason['weight']:+.1f}  {reason['text']}{particular(reason, decision['set_code'])}"
     if why["alternatives"]:
         others = ", ".join(
             f"{shorten(a['text'], LONGEST_NAME)} ({a['score']:+.1f})" for a in why["alternatives"]
         )
         yield f"    Scores of the others: {others}"
+
+
+def particular(reason: dict[str, Any], set_code: str) -> str:
+    """How much of a reason is knowledge of this set, unless the reason is about the set anyway."""
+    if abs(reason["from_set"]) < 0.05 or reason["from_set"] == reason["weight"]:
+        return ""
+    return f" ({reason['from_set']:+.1f} of it is particular to {set_code})"
 
 
 def game_over(event: Event) -> str:

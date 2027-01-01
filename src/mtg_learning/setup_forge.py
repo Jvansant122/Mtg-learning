@@ -100,10 +100,14 @@ def download(url: str, target: Path, sha256: str) -> None:
     """Downloads to a temporary name, so that a broken download is never mistaken for a good one."""
     partial = target.with_suffix(".part")
     digest = hashlib.sha256()
-    with urllib.request.urlopen(url, timeout=60) as response, partial.open("wb") as out:
-        while chunk := response.read(1 << 20):
-            digest.update(chunk)
-            out.write(chunk)
+    try:
+        with urllib.request.urlopen(url, timeout=60) as response, partial.open("wb") as out:
+            while chunk := response.read(1 << 20):
+                digest.update(chunk)
+                out.write(chunk)
+    except OSError as error:
+        partial.unlink(missing_ok=True)
+        raise SetupError(f"Could not download {url}: {error}") from error
     if digest.hexdigest() != sha256:
         partial.unlink()
         raise SetupError(f"The download from {url} does not match its known checksum.")
@@ -112,7 +116,7 @@ def download(url: str, target: Path, sha256: str) -> None:
 
 def run_installer(install: Install, installer: Path) -> None:
     options = install.root / "installer.properties"
-    options.write_text(f"INSTALL_PATH={install.forge_home.as_posix()}\n", encoding="utf-8")
+    write_properties(options, {"INSTALL_PATH": install.forge_home.as_posix()})
     done = subprocess.run(
         [install.java, "-Djava.awt.headless=true", "-jar", str(installer), "-options-auto", str(options)],
         capture_output=True,
@@ -125,8 +129,16 @@ def run_installer(install: Install, installer: Path) -> None:
 
 def write_profile(install: Install) -> None:
     """Keeps Forge's settings and caches inside our own folder instead of the user's Forge profile."""
-    lines = [f"{key}Dir={(install.root / key).as_posix()}/" for key in ("user", "cache")]
-    (install.forge_home / "forge.profile.properties").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    folders = {f"{key}Dir": f"{(install.root / key).as_posix()}/" for key in ("user", "cache")}
+    write_properties(install.forge_home / "forge.profile.properties", folders)
+
+
+def write_properties(path: Path, values: dict[str, str]) -> None:
+    """Writes a Java properties file, which only holds plain letters: others become \\uXXXX."""
+    text = "".join(f"{key}={value}\n" for key, value in values.items())
+    units = text.encode("utf-16-be")
+    codes = (int.from_bytes(units[i : i + 2], "big") for i in range(0, len(units), 2))
+    path.write_text("".join(chr(c) if c < 128 else f"\\u{c:04x}" for c in codes), encoding="ascii")
 
 
 def build_bridge(install: Install, javac: str) -> None:

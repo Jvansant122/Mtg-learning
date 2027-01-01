@@ -59,7 +59,8 @@ public final class Main {
             } catch (final RuntimeException | StackOverflowError e) {
                 e.printStackTrace();
                 final JsonObject error = new JsonObject();
-                error.addProperty("message", e.toString());
+                // Our own checks use this exception, and their messages are written for people.
+                error.addProperty("message", e instanceof IllegalArgumentException ? e.getMessage() : e.toString());
                 wire.send("error", error);
             }
         }

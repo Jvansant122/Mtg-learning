@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """A linear policy: the first bot that can learn, and the one that explains itself exactly.
 
-Every option gets named features, each feature has a weight, and the score is the sum of
-weight * value. Options are then picked one at a time with a softmax over the scores, together with
-a "stop" option (score 0) as soon as the decision's minimum is met. Because the score is a plain
-sum, each feature's share of it is a true reason for the choice, not a story told afterwards.
+Every option gets named features. Each feature has a weight: a general one plus one for the set
+being played (see `weights.py`). The score is the sum of weight * value. Options are then picked one
+at a time with a softmax over the scores, together with a "stop" option (score 0) as soon as the
+decision's minimum is met. Because the score is a plain sum, each feature's share of it is a true
+reason for the choice, not a story told afterwards.
 
 The starting weights are hand-set, so an untrained bot already plays sensibly. Training (see
 `training.py`) moves the same weights. A neural policy can replace this class later: it only has to
@@ -13,16 +14,14 @@ offer `choose`.
 
 from __future__ import annotations
 
-import json
 import math
 import random
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from pathlib import Path
 
 from .contract import Alternative, Choice, Decision, Explanation, Option, Reason
+from .weights import CARD, Features, Weights
 
-Features = dict[str, float]
 #: (decision, option, options already picked in this decision) -> named feature values
 FeatureFunction = Callable[[Decision, Option, tuple[int, ...]], Features]
 
@@ -40,6 +39,7 @@ class Step:
     offered: tuple[Features, ...]
     may_stop: bool
     taken: int
+    set_code: str = ""
 
 
 def softmax(scores: list[float]) -> list[float]:
@@ -56,7 +56,7 @@ class LinearPolicy:
         self,
         name: str,
         features: FeatureFunction,
-        weights: Mapping[str, float],
+        weights: Weights,
         phrases: Mapping[str, str],
         *,
         temperature: float = 0.0,
@@ -64,16 +64,14 @@ class LinearPolicy:
     ) -> None:
         self.name = name
         self.features = features
-        self.weights = dict(weights)
+        #: May be shared: bots that play side by side can learn into the same weights.
+        self.weights = weights
         self.phrases = phrases
         #: 0 always takes the best option; above 0 samples, which training needs.
         self.temperature = temperature
         self.random = random.Random(seed)
         #: Steps of the latest decision, for the trainer.
         self.last_steps: list[Step] = []
-
-    def score(self, features: Features) -> float:
-        return sum(self.weights.get(name, 0.0) * value for name, value in features.items())
 
     def choose(self, decision: Decision) -> Choice:
         picks: tuple[int, ...] = ()
@@ -84,16 +82,18 @@ class LinearPolicy:
         while open_options := decision.open_options(picks):
             may_stop = len(picks) >= decision.minimum
             offered = [self.features(decision, option, picks) for option in open_options]
-            scores = [self.score(f) for f in offered]
+            scores = [self.weights.score(f, decision.set_code) for f in offered]
             last_look = list(zip(open_options, offered, scores, strict=True))
             index = self._take(scores + [0.0] if may_stop else scores)
-            steps.append(Step(tuple(offered), may_stop, index))
+            steps.append(Step(tuple(offered), may_stop, index, decision.set_code))
             if index == len(open_options):
                 break
             picks += (open_options[index].id,)
             taken.append((open_options[index], offered[index]))
         self.last_steps = steps
-        return Choice(picks, self._explain(taken, last_look, may_stop=bool(steps) and steps[-1].may_stop))
+        return Choice(
+            picks, self._explain(decision, taken, last_look, may_stop=bool(steps) and steps[-1].may_stop)
+        )
 
     def _take(self, scores: list[float]) -> int:
         if self.temperature <= 0:
@@ -103,6 +103,7 @@ class LinearPolicy:
 
     def _explain(
         self,
+        decision: Decision,
         taken: list[tuple[Option, Features]],
         last_look: list[tuple[Option, Features, float]],
         *,
@@ -129,34 +130,33 @@ class LinearPolicy:
         )
         summary = "; ".join(option.text for option, _ in taken) or "None of these"
         most = MAX_REASONS if len(taken) < 2 else MAX_REASONS // 2
-        reasons = tuple(r for option, features in taken for r in self._reasons(option, features, most))
+        reasons = tuple(
+            r for option, features in taken for r in self._reasons(decision, option, features, most)
+        )
         if passed_over:
             closest, features, _, _ = passed_over[0]
             summary += f", over {closest.text}"
             if not reasons:
                 # Passing and choosing nothing score 0, so the reason lies in what was turned down.
-                reasons = self._reasons(closest, features, most)
+                reasons = self._reasons(decision, closest, features, most)
         if not reasons and (passed_over or len(taken) > 1):
             summary += ". None of my rules say anything about this choice"
         return Explanation(f"{summary}.", reasons, alternatives)
 
-    def _reasons(self, option: Option, features: Features, most: int) -> tuple[Reason, ...]:
+    def _reasons(
+        self, decision: Decision, option: Option, features: Features, most: int
+    ) -> tuple[Reason, ...]:
         """The features that moved an option's score most, in words."""
-        shares = [(name, value, self.weights.get(name, 0.0) * value) for name, value in features.items()]
-        shares = [s for s in shares if abs(s[2]) > 1e-9]
-        shares.sort(key=lambda s: -abs(s[2]))
-        return tuple(
-            Reason(option.text, self.phrases.get(name, name).format(value=value), round(share, 3))
-            for name, value, share in shares[:most]
-        )
+        reasons = []
+        for name, value in features.items():
+            general, of_set = self.weights.parts(name, decision.set_code)
+            share = (general + of_set) * value
+            if abs(share) > 1e-9:
+                text = self._phrase(name, value, decision.set_code)
+                reasons.append(Reason(option.text, text, round(share, 3), round(of_set * value, 3)))
+        return tuple(sorted(reasons, key=lambda r: -abs(r.weight))[:most])
 
-    def save(self, path: Path) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        body = {"policy": "linear", "name": self.name, "weights": dict(sorted(self.weights.items()))}
-        path.write_text(json.dumps(body, indent=2) + "\n", encoding="utf-8")
-
-    def load(self, path: Path) -> None:
-        body = json.loads(path.read_text(encoding="utf-8"))
-        if body.get("policy") != "linear":
-            raise ValueError(f"{path} does not hold a linear policy")
-        self.weights.update({name: float(value) for name, value in body["weights"].items()})
+    def _phrase(self, name: str, value: float, set_code: str) -> str:
+        if name.startswith(CARD):
+            return f"what I have learned about {name.removeprefix(CARD)} in {set_code}"
+        return self.phrases[name].format(value=value)

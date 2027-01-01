@@ -14,22 +14,20 @@ import java.util.TreeMap;
 final class ExternalPlayer extends LobbyPlayerAi {
     private final Wire wire;
     private final int seat;
-    private final int maxTurns;
     /** Decisions that Forge's AI made for this seat; see {@link ExternalController}. */
     final Map<String, Integer> delegated = new TreeMap<>();
 
-    ExternalPlayer(final String name, final Wire wire, final int seat, final int maxTurns) {
+    ExternalPlayer(final String name, final Wire wire, final int seat) {
         super(name, null);
         this.wire = wire;
         this.seat = seat;
-        this.maxTurns = maxTurns;
         setAiProfile(Games.AI_PROFILE);
     }
 
     @Override
     public Player createIngamePlayer(final Game game, final int id) {
         final Player player = new Player(getName(), game, id);
-        player.setFirstController(new ExternalController(game, player, this, wire, seat, maxTurns, delegated));
+        player.setFirstController(new ExternalController(game, player, this, wire, seat, delegated));
         return player;
     }
 }

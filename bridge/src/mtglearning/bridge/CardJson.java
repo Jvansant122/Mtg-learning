@@ -8,11 +8,13 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 
 import forge.card.CardRules;
+import forge.card.CardStateName;
 import forge.card.CardTypeView;
 import forge.card.ColorSet;
 import forge.card.MagicColor;
 import forge.card.mana.ManaCost;
 import forge.game.card.Card;
+import forge.game.card.CardState;
 import forge.game.card.CounterType;
 import forge.game.keyword.KeywordInterface;
 import forge.gamemodes.limited.DraftRankCache;
@@ -50,7 +52,6 @@ final class CardJson {
     /** A card in a game that the viewer is allowed to see. Callers check that; see {@link StateJson}. */
     static JsonObject ofGame(final Card card) {
         final JsonObject json = new JsonObject();
-        json.addProperty("id", card.getId());
         json.addProperty("name", card.getName());
         describe(json, card.getManaCost(), card.getColor(), card.getType());
         if (card.isCreature()) {
@@ -75,18 +76,42 @@ final class CardJson {
         if (!counters.isEmpty()) {
             json.add("counters", counters);
         }
-        if (card.isAttachedToEntity()) {
-            json.addProperty("attached_to", card.getEntityAttachedTo().getId());
+        return json;
+    }
+
+    /** Describes one face of a card, such as the half of an Adventure that is being cast. */
+    static void setFace(final JsonObject json, final CardState face) {
+        json.addProperty("name", face.getName());
+        describe(json, face.getManaCost(), face.getColor(), face.getType());
+        if (face.getType().isCreature()) {
+            json.addProperty("power", face.getBasePower());
+            json.addProperty("toughness", face.getBaseToughness());
+        } else {
+            json.remove("power");
+            json.remove("toughness");
         }
+    }
+
+    /** A face-down card that the viewer may look at: what it really is, and in play the body it has for now. */
+    static JsonObject ownFaceDown(final Card card) {
+        final JsonObject json = ofGame(card);
+        final CardState face = card.getState(CardStateName.Original);
+        if (card.isInPlay()) {
+            json.addProperty("name", face.getName());
+            describe(json, face.getManaCost(), card.getColor(), card.getType());
+        } else {
+            setFace(json, face);
+        }
+        json.addProperty("face_down", true);
         return json;
     }
 
     /** What anyone can tell about a face-down card: that it is there. */
     static JsonObject faceDown(final Card card) {
         final JsonObject json = new JsonObject();
-        json.addProperty("id", card.getId());
         json.addProperty("name", "face-down card");
         json.addProperty("face_down", true);
+        json.add("keywords", new JsonArray());
         if (card.isCreature() && card.isInPlay()) {
             describe(json, ManaCost.NO_COST, ColorSet.C, card.getType());
             json.addProperty("power", card.getNetPower());

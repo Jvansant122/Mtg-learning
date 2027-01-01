@@ -37,16 +37,21 @@ On Windows, write `.venv\Scripts\` instead of `.venv/bin/`.
 - `setup` downloads Forge (310 MB) from its GitHub release into `.forge/` in this folder. A Forge that you already
   have is left alone.
 - `run` drafts Foundations with eight seats, builds decks and plays a game against Forge's own AI. Add `--set EOE` for
-  another set, `--seed 2` for another draft, or `--opponent self` to let the bot play itself.
+  another set, `--seed 2` for another draft, or `--opponent handset` to let the bot play itself.
 - `show` prints what the bot did and why. Add `--seat 0` for everyone's decisions.
 
 Two more commands measure and train the bots:
 
 ```
-.venv/bin/mtgl evaluate --games 40
-.venv/bin/mtgl train play --episodes 200
-.venv/bin/mtgl evaluate --games 40 --weights data/weights/play.json
+.venv/bin/mtgl evaluate play --games 40
+.venv/bin/mtgl train play --set FDN EOE --episodes 200
+.venv/bin/mtgl weights data/weights/play.json
+.venv/bin/mtgl evaluate play --games 40 --weights data/weights/play.json
 ```
+
+What a bot learns is kept in two parts: general Magic knowledge that every set shares, and a small part for each set.
+Training on several sets at once teaches it to tell the two apart.
+([How](docs/architecture.md#general-magic-and-one-set))
 
 ## Read more
 

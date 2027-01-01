@@ -33,7 +33,6 @@ final class Games {
      * ...], "seed", "max_turns"}. Sends decisions to the bots while it runs.
      */
     static JsonObject play(final JsonObject request, final Wire wire) {
-        final int maxTurns = request.get("max_turns").getAsInt();
         final JsonArray seats = request.getAsJsonArray("seats");
         final List<RegisteredPlayer> players = new ArrayList<>();
         for (int seat = 0; seat < seats.size(); seat++) {
@@ -41,7 +40,7 @@ final class Games {
             final String name = setup.get("name").getAsString();
             final RegisteredPlayer player =
                     new RegisteredPlayer(Limited.deckFrom(name, setup.getAsJsonArray("deck")));
-            player.setPlayer(account(setup.get("controller").getAsString(), name, seat, maxTurns, wire));
+            player.setPlayer(account(setup.get("controller").getAsString(), name, seat, wire));
             players.add(player);
         }
         final GameRules rules = new GameRules(GameType.Draft);
@@ -53,14 +52,15 @@ final class Games {
         Limited.seed(request);
         final Game game = match.createGame();
         game.setNoGUIUser();
+        game.subscribeToEvents(new TurnLimit(game, request.get("max_turns").getAsInt()));
         match.startGame(game);
         return result(game, players);
     }
 
-    private static LobbyPlayer account(final String controller, final String name, final int seat, final int maxTurns,
+    private static LobbyPlayer account(final String controller, final String name, final int seat,
                                        final Wire wire) {
         return switch (controller) {
-            case "bot" -> new ExternalPlayer(name, wire, seat, maxTurns);
+            case "bot" -> new ExternalPlayer(name, wire, seat);
             case "forge-ai" -> {
                 final LobbyPlayerAi ai = new LobbyPlayerAi(name, null);
                 ai.setAiProfile(AI_PROFILE);

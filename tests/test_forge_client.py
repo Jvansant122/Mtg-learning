@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from mtg_learning import setup_forge
+from mtg_learning.arena import Engines
 from mtg_learning.contract import Choice, Explanation, IllegalChoice
 from mtg_learning.forge import PROTOCOL, Forge, ForgeError, Seat
 from mtg_learning.play_bot import play_bot
@@ -85,6 +86,22 @@ def test_a_crash_is_reported_instead_of_waited_for(install):
         forge.play([Seat("a", DECK, play_bot()), Seat("b", DECK)], 1, max_turns=0)
 
 
+def test_engines_share_the_work_and_report_a_failure(install):
+    def work(forge, job):
+        if job == 7:
+            forge.open_packs("XYZ", 1, 1)
+        seats = [Seat("bot", DECK, play_bot()), Seat("ai", DECK)]
+        return id(forge), forge.play(seats, job).winner
+
+    with Engines(install, 2) as engines:
+        results = list(engines.each(range(6), work))
+        assert [winner for _, winner in results] == [1] * 6
+        assert len({forge for forge, _ in results}) == 2
+        with pytest.raises(ForgeError, match="no booster"):
+            list(engines.each(range(6, 9), work))
+        assert len(list(engines.each(range(3), work))) == 3
+
+
 def test_silence_ends_the_process(install):
     with Forge(install, silence_limit=1.0) as forge:
         with pytest.raises(ForgeError, match="said nothing"):
@@ -107,3 +124,14 @@ def test_a_download_with_the_wrong_checksum_is_thrown_away(tmp_path):
     with pytest.raises(SetupError, match="checksum"):
         download((tmp_path / "file").as_uri(), tmp_path / "got", setup_forge.FORGE_SHA256)
     assert sorted(p.name for p in tmp_path.iterdir()) == ["file"]
+
+
+def test_a_failed_download_is_explained_and_leaves_nothing_behind(tmp_path):
+    with pytest.raises(SetupError, match="Could not download"):
+        download((tmp_path / "missing").as_uri(), tmp_path / "got", setup_forge.FORGE_SHA256)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_folders_with_accents_survive_javas_properties_format(tmp_path):
+    setup_forge.write_properties(tmp_path / "p", {"INSTALL_PATH": "/home/José/🂡"})
+    assert (tmp_path / "p").read_bytes() == b"INSTALL_PATH=/home/Jos\\u00e9/\\ud83c\\udca1\n"

@@ -20,6 +20,7 @@ python -m venv .venv && .venv/bin/pip install -e ".[dev]"
 - **Explanations are true.** Reasons come from the numbers that made the choice, never from text written afterwards.
 - **Nothing hidden leaks.** Bots learn about a game only through `StateJson.java`.
 - **Forge stays as released.** Extend it from `bridge/`; do not patch it.
-- **No silent help.** When Forge's AI decides something for a bot, count it with `delegate(...)`.
+- **No silent help.** When Forge's AI decides something for a bot, count it with `delegate(...)` (`CountedAi.java`).
 - New files start with an `SPDX-License-Identifier: GPL-3.0-or-later` line.
 - A feature in a bot needs a weight and a phrase, and a value of zero or more.
+- General knowledge and set knowledge stay apart. Nothing about one set or one card goes into the general weights.

@@ -1,5 +1,5 @@
 # Forge install, compiled bridge and run records stay on this machine
-/.forge/
+.forge
 /runs/
 /data/
 

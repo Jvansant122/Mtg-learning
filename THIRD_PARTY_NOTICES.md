@@ -20,10 +20,13 @@ Forge's download holds other things under their own terms: libraries (one of the
 rankings, pictures and music. So do not commit or share the Forge download, a jar that contains it, or its card
 rankings and card scripts.
 
-### Gson
+### Java libraries
 
-- https://github.com/google/gson, version 2.13.2, Apache License 2.0
-- The bridge uses the copy that comes with Forge.
+The bridge uses the copies of these that come with Forge:
+
+- Gson 2.13.2, https://github.com/google/gson, Apache License 2.0
+- Guava 33.3.1, https://github.com/google/guava, Apache License 2.0
+- Apache Commons Lang 3.18.0, https://commons.apache.org/proper/commons-lang/, Apache License 2.0
 
 ### Development tools
 

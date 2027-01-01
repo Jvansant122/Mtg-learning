@@ -10,10 +10,8 @@ import forge.LobbyPlayer;
 import forge.ai.AiCardMemory;
 import forge.ai.ComputerUtilAbility;
 import forge.ai.ComputerUtilMana;
-import forge.ai.PlayerControllerAi;
 import forge.game.Game;
 import forge.game.GameActionUtil;
-import forge.game.GameEndReason;
 import forge.game.GameEntity;
 import forge.game.GameObject;
 import forge.game.ability.ApiType;
@@ -25,13 +23,11 @@ import forge.game.card.CardState;
 import forge.game.combat.Combat;
 import forge.game.combat.CombatUtil;
 import forge.game.cost.Cost;
-import forge.game.keyword.Keyword;
-import forge.game.keyword.KeywordInterface;
-import forge.game.player.DelayedReveal;
+import forge.game.cost.CostDecisionMakerBase;
+import forge.game.cost.CostPayment;
 import forge.game.player.PlaySpellAbility;
 import forge.game.player.Player;
 import forge.game.player.PlayerActionConfirmMode;
-import forge.game.replacement.ReplacementEffect;
 import forge.game.spellability.AbilitySub;
 import forge.game.spellability.OptionalCostValue;
 import forge.game.spellability.SpellAbility;
@@ -40,7 +36,6 @@ import forge.game.spellability.TargetRestrictions;
 import forge.game.trigger.WrappedAbility;
 import forge.game.zone.ZoneType;
 import forge.util.ITriggerEvent;
-import forge.util.collect.FCollectionView;
 
 import org.apache.commons.lang3.tuple.ImmutablePair;
 
@@ -51,7 +46,6 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.function.Supplier;
 
 /**
  * A seat whose decisions are made by a bot on the Python side.
@@ -60,59 +54,24 @@ import java.util.function.Supplier;
  * are counted in {@link #delegated}, because a win rate means little if the AI made many of the bot's choices.
  * docs/protocol.md lists who decides what.
  */
-final class ExternalController extends PlayerControllerAi {
-    /** Uses of one ability per turn that are offered, so that a free ability cannot loop forever. */
+final class ExternalController extends CountedAi {
+    /** Uses per turn that are offered of an ability without mana or a tap in its cost, so that it cannot loop. */
     private static final int USES_PER_TURN = 4;
     /** Most values of X that are offered. */
     private static final int MOST_NUMBERS = 31;
 
     private final Wire wire;
     private final int seat;
-    private final int maxTurns;
-    /** Decisions that Forge's AI made for the bot, by kind. */
-    private final Map<String, Integer> delegated;
-    private final Thread gameThread = Thread.currentThread();
-    /** Above zero while Forge's AI is thinking; whatever it asks this controller then is its own business. */
-    private int aiDepth;
 
     private int countedTurn = -1;
     private final Map<String, Integer> usesThisTurn = new HashMap<>();
     private final Set<String> failedThisTurn = new HashSet<>();
 
     ExternalController(final Game game, final Player player, final LobbyPlayer lobby, final Wire wire, final int seat,
-                       final int maxTurns, final Map<String, Integer> delegated) {
-        super(game, player, lobby);
+                       final Map<String, Integer> delegated) {
+        super(game, player, lobby, delegated);
         this.wire = wire;
         this.seat = seat;
-        this.maxTurns = maxTurns;
-        this.delegated = delegated;
-    }
-
-    // ---- Who decides ----
-
-    /**
-     * Whether a question is for the bot. Forge's AI copies games to look ahead and thinks on threads of its own; those
-     * copies and threads must never reach the bot.
-     */
-    private boolean botDecides() {
-        return aiDepth == 0 && !getGame().isSimulationCopy() && Thread.currentThread() == gameThread;
-    }
-
-    private <T> T withAi(final Supplier<T> decision) {
-        aiDepth++;
-        try {
-            return decision.get();
-        } finally {
-            aiDepth--;
-        }
-    }
-
-    /** Lets Forge's AI decide something that the bot is not asked yet, and counts it. */
-    private <T> T delegate(final String kind, final Supplier<T> decision) {
-        if (botDecides()) {
-            delegated.merge(kind, 1, Integer::sum);
-        }
-        return withAi(decision);
     }
 
     private <T> Question<T> question(final String kind, final String prompt) {
@@ -130,11 +89,25 @@ final class ExternalController extends PlayerControllerAi {
     // ---- Opening hand ----
 
     @Override
+    public Player chooseStartingPlayer(final boolean isFirstGame) {
+        if (!botDecides()) {
+            return super.chooseStartingPlayer(isFirstGame);
+        }
+        final Question<Player> question = question("play_or_draw", "Who goes first?");
+        question.option(player, "play", "Go first", null, data -> { });
+        question.option(StateJson.opponentOf(player), "draw", "Go second and draw a card more", null, data -> { });
+        return question.askOne();
+    }
+
+    @Override
     public boolean mulliganKeepHand(final Player firstPlayer, final int cardsToReturn) {
         if (!botDecides()) {
             return super.mulliganKeepHand(firstPlayer, cardsToReturn);
         }
         final CardCollectionView hand = player.getCardsIn(ZoneType.Hand);
+        if (hand.isEmpty()) {
+            return true;
+        }
         final Question<Boolean> question = question("mulligan", "Keep this opening hand?");
         question.option(true, "keep", "Keep this hand of " + hand.size(), null, data -> {
             data.addProperty("lands", hand.stream().filter(Card::isLand).count());
@@ -162,23 +135,21 @@ final class ExternalController extends PlayerControllerAi {
         if (!botDecides()) {
             return super.chooseSpellAbilityToPlay();
         }
-        final Game game = getGame();
-        if (game.getPhaseHandler().getTurn() > maxTurns) {
-            // Every player has to have drawn as well, or Forge counts them all as winners.
-            game.getPlayers().forEach(Player::intentionalDraw);
-            game.setGameOver(GameEndReason.Draw);
-            return null;
-        }
         final Question<SpellAbility> question = question("priority", "What do you want to do?");
         question.option(null, "pass", "Pass", null, data -> { });
         for (final SpellAbility ability : withAi(this::playable)) {
             final Card card = ability.getHostCard();
             final String kind = ability.isLandAbility() ? "land" : ability.isSpell() ? "cast" : "activate";
             question.option(ability, kind, describe(ability, kind), null, data -> {
-                data.add("card", StateJson.card(card, player));
+                final JsonObject shown = StateJson.card(card, player);
+                if (ability.isSpell() && ability.getCardState() != null) {
+                    CardJson.setFace(shown, ability.getCardState());
+                }
+                data.add("card", shown);
                 Effects.describe(data, Effects.main(ability), player);
                 data.addProperty("text", String.valueOf(ability));
-                data.addProperty("cost", String.valueOf(ability.getPayCosts()));
+                data.addProperty("cost", price(ability));
+                data.addProperty("mana", mana(ability));
                 data.addProperty("from", card.getZone() == null ? "" : card.getZone().getZoneType().name());
             });
         }
@@ -202,7 +173,7 @@ final class ExternalController extends PlayerControllerAi {
             for (final SpellAbility ability : card.getAllPossibleAbilities(player, true)) {
                 final String use = useKey(ability);
                 if (ability.isManaAbility() || failedThisTurn.contains(use)
-                        || usesThisTurn.getOrDefault(use, 0) >= USES_PER_TURN
+                        || costsNothingLasting(ability) && usesThisTurn.getOrDefault(use, 0) >= USES_PER_TURN
                         || !ability.isLandAbility() && !affordableWithTargets(ability)) {
                     continue;
                 }
@@ -214,6 +185,11 @@ final class ExternalController extends PlayerControllerAi {
         return new ArrayList<>(plays.values());
     }
 
+    private static boolean costsNothingLasting(final SpellAbility ability) {
+        final Cost cost = ability.getPayCosts();
+        return cost == null || !cost.hasTapCost() && cost.getTotalMana().getCMC() == 0;
+    }
+
     /**
      * The rules checks that `canPlay` leaves out. ComputerUtilCost.canPayCost looks like the obvious call here, but it
      * also refuses plays that Forge's AI would not like, and would hide legal plays from the bot.
@@ -221,11 +197,58 @@ final class ExternalController extends PlayerControllerAi {
     private boolean affordableWithTargets(final SpellAbility ability) {
         final Cost cost = ability.getPayCosts();
         if (!ability.checkRestrictions(player)
+                || !CostPayment.canPayAdditionalCosts(cost, ability, false, player)
                 || cost != null && cost.hasManaCost() && !ComputerUtilMana.canPayManaCost(ability, player, 0, false)
-                || !ComputerUtilAbility.isFullyTargetable(ability)) {
+                || !canTargetWith(ability, null) && valuesOfX(ability, 1, Integer.MAX_VALUE).isEmpty()) {
             return false;
         }
-        return ability.getApi() != ApiType.Charm || !CharmEffect.makePossibleOptions(ability).isEmpty();
+        return ability.getApi() != ApiType.Charm || CharmEffect.makePossibleOptions(ability).stream()
+                .anyMatch(mode -> canPayFor(ability, List.of(mode)));
+    }
+
+    /** The values of X that can be paid for and that leave something to target, for "with mana value X" and such. */
+    private List<Integer> valuesOfX(final SpellAbility ability, final int min, final int max) {
+        final Cost cost = ability.getPayCosts();
+        final List<Integer> values = new ArrayList<>();
+        if (cost == null || !cost.hasXInAnyCostPart()) {
+            return values;
+        }
+        int most = max;
+        if (cost.hasManaCost() && cost.getCostMana().getAmountOfX() > 0) {
+            most = Math.min(most, withAi(() -> ComputerUtilMana.determineLeftoverMana(ability, player, false)));
+        }
+        final Integer other = cost.getMaxForNonManaX(ability, player, false);
+        most = other == null ? most : Math.min(most, other);
+        for (int value = min; value <= most && values.size() < MOST_NUMBERS; value++) {
+            if (canTargetWith(ability, value)) {
+                values.add(value);
+            }
+        }
+        return values;
+    }
+
+    private static boolean canTargetWith(final SpellAbility ability, final Integer x) {
+        final Integer before = ability.getXManaCostPaid();
+        ability.setXManaCostPaid(x);
+        try {
+            return ComputerUtilAbility.isFullyTargetable(ability);
+        } finally {
+            ability.setXManaCostPaid(before);
+        }
+    }
+
+    /** Whether there is mana for these modes together, for cards where each mode adds to the cost. */
+    private boolean canPayFor(final SpellAbility ability, final List<AbilitySub> modes) {
+        if (ability.isTrigger() || modes.size() < 2 && !modes.get(0).hasParam("ModeCost")) {
+            return true;
+        }
+        ability.setSubAbility(null);
+        CharmEffect.chainAbilities(ability, new ArrayList<>(modes));
+        try {
+            return withAi(() -> ComputerUtilMana.canPayManaCost(ability, player, 0, false));
+        } finally {
+            ability.setSubAbility(null);
+        }
     }
 
     private static String useKey(final SpellAbility ability) {
@@ -237,10 +260,27 @@ final class ExternalController extends PlayerControllerAi {
         final String name = face == null ? ability.getHostCard().getName() : face.getName();
         return switch (kind) {
             case "land" -> "Play " + name;
-            case "cast" -> ability.getAlternativeCost() == null ? "Cast " + name
-                    : "Cast " + name + " (" + ability.getAlternativeCost() + ", " + ability.getPayCosts() + ")";
+            case "cast" -> {
+                final String way = ability.isCastFaceDown() ? "face down"
+                        : ability.hasParam("Prototype") ? "as a prototype"
+                        : ability.getAlternativeCost() == null ? null : ability.getAlternativeCost().toString();
+                yield "Cast " + name + (way == null ? "" : " (" + way + ", " + price(ability) + ")");
+            }
             default -> name + ": " + ability;
         };
+    }
+
+    /** Everything that has to be paid. Unlike the cost's rules text, this names the mana too. */
+    private static String price(final SpellAbility ability) {
+        final Cost cost = ability.getPayCosts();
+        final String text = cost == null ? "" : cost.toSimpleString().strip();
+        return text.isEmpty() ? "nothing" : text;
+    }
+
+    /** The mana to pay after discounts and surcharges, with X counted as nothing. */
+    private int mana(final SpellAbility ability) {
+        return withAi(() -> ComputerUtilMana.calculateManaCost(ability.getPayCosts(), ability, player, true, 0, false)
+                .getConvertedManaCost());
     }
 
     /**
@@ -263,7 +303,7 @@ final class ExternalController extends PlayerControllerAi {
                 && getGame().getStack().getIllegalAdditionCount(card) == illegalBefore;
         if (!played) {
             failedThisTurn.add(use);
-            notice("Forge took back " + name + ", because it could not be completed legally");
+            notice("Forge took back " + name + ", because not all of it could be paid for or chosen");
         }
         return played;
     }
@@ -277,65 +317,75 @@ final class ExternalController extends PlayerControllerAi {
             return super.chooseTargetsFor(ability);
         }
         final boolean divided = ability.isDividedAsYouChoose();
-        final int most = divided ? Math.min(ability.getMaxTargets(), ability.getStillToDivide())
-                : ability.getMaxTargets();
-        while (ability.getTargets().size() < most) {
-            final boolean mayStop = ability.isMinTargetChosen();
-            final Question<GameObject> question = question("target",
-                    "Choose a target for " + ability.getHostCard().getName() + ".");
-            if (rules.getZone().contains(ZoneType.Stack)) {
-                for (final SpellAbilityStackInstance item : getGame().getStack()) {
-                    final SpellAbility spell = item.getSpellAbility();
-                    if (ability.canTargetSpellAbility(spell) && !ability.getTargets().contains(spell)) {
-                        targetOption(question, ability, spell, spell.getHostCard(), spell.getActivatingPlayer(),
-                                "spell");
-                    }
-                }
-            }
-            for (final GameEntity candidate : rules.getAllCandidates(ability)) {
-                if (ability.getTargets().contains(candidate)) {
-                    continue;
-                }
-                if (candidate instanceof Card card) {
-                    targetOption(question, ability, card, card, card.getController(), "card");
-                } else if (candidate instanceof Player other) {
-                    targetOption(question, ability, other, null, other, "player");
-                }
-            }
-            if (question.size() == 0) {
+        while (ability.getTargets().size() < ability.getMaxTargets()) {
+            // Once something is being divided, all of it has to go somewhere.
+            final boolean dividing = divided && !ability.getTargets().isEmpty();
+            if (dividing && ability.getStillToDivide() == 0) {
                 break;
             }
-            final List<GameObject> picked = question.ask(mayStop ? 0 : 1, 1);
+            final List<GameObject> candidates = Effects.candidates(ability);
+            if (candidates.isEmpty()) {
+                break;
+            }
+            final Question<GameObject> question = question("target",
+                    "Choose a target for " + ability.getHostCard().getName() + ".");
+            for (final GameObject candidate : candidates) {
+                question.option(candidate, candidate instanceof Player ? "player"
+                                : candidate instanceof Card ? "card" : "spell",
+                        targetName(candidate), null, data -> describeTarget(data, ability, candidate));
+            }
+            final List<GameObject> picked = question.ask(ability.isMinTargetChosen() && !dividing ? 0 : 1, 1);
             if (picked.isEmpty()) {
                 break;
             }
             ability.getTargets().add(picked.get(0));
-        }
-        if (divided) {
-            divideEvenly(ability);
+            if (divided) {
+                ability.addDividedAllocation(picked.get(0), share(ability, picked.get(0)));
+            }
         }
         return ability.isTargetNumberValid();
     }
 
-    private static void divideEvenly(final SpellAbility ability) {
-        final List<GameObject> targets = new ArrayList<>(ability.getTargets());
-        for (int i = 0; i < targets.size(); i++) {
-            final int left = targets.size() - i;
-            ability.addDividedAllocation(targets.get(i), (ability.getStillToDivide() + left - 1) / left);
+    /** How much of what is being divided, such as damage, goes to the target that was just chosen. */
+    private int share(final SpellAbility ability, final GameObject target) {
+        final int left = ability.getStillToDivide();
+        final int chosen = ability.getTargets().size();
+        final int more = Math.min(ability.getMaxTargets() - chosen, Effects.candidates(ability).size());
+        final int most = left - Math.max(0, ability.getMinTargets() - chosen);
+        if (more == 0 || most <= 1) {
+            return more == 0 ? left : 1;
         }
+        final Question<Integer> question = question("share", "How much of the " + left + " from "
+                + ability.getHostCard().getName() + " goes to " + targetName(target) + "?");
+        for (int value = 1; value <= most; value++) {
+            final int amount = value;
+            question.option(amount, "share", String.valueOf(amount), null, data -> {
+                describeTarget(data, ability, target);
+                data.addProperty("value", amount);
+                data.addProperty("left", left);
+                if (data.has("damage")) {
+                    data.addProperty("damage", amount);
+                }
+            });
+        }
+        return question.askOne();
     }
 
-    private void targetOption(final Question<GameObject> question, final SpellAbility ability, final GameObject target,
-                              final Card card, final Player owner, final String kind) {
-        final boolean mine = player.equals(owner);
-        final String text = card == null ? (mine ? "me" : "my opponent") : nameAndSide(card, mine);
-        question.option(target, kind, text, null, data -> {
-            if (card != null) {
-                data.add("card", StateJson.card(card, player));
-            }
-            data.addProperty("mine", mine);
-            Effects.describe(data, ability, player);
-        });
+    private String targetName(final GameObject target) {
+        if (target instanceof Player) {
+            return target.equals(player) ? "me" : "my opponent";
+        }
+        final Card card = target instanceof SpellAbility spell ? spell.getHostCard() : (Card) target;
+        return nameAndSide(card, Effects.belongsTo(target, player));
+    }
+
+    private void describeTarget(final JsonObject data, final SpellAbility ability, final GameObject target) {
+        if (!(target instanceof Player)) {
+            data.add("card", StateJson.card(target instanceof SpellAbility spell ? spell.getHostCard() : (Card) target,
+                    player));
+        }
+        data.addProperty("mine", Effects.belongsTo(target, player));
+        Effects.describe(data, ability, player);
     }
 
     @Override
@@ -344,17 +394,41 @@ final class ExternalController extends PlayerControllerAi {
         if (!botDecides() || possible.isEmpty()) {
             return super.chooseModeForAbility(ability, possible, min, num, allowRepeat);
         }
-        if (allowRepeat) {
-            return delegate("repeatable_modes",
-                    () -> super.chooseModeForAbility(ability, possible, min, num, true));
+        final boolean pawprints = ability.hasParam("Pawprint");
+        final List<AbilitySub> chosen = new ArrayList<>();
+        int left = num;
+        while (left > 0) {
+            final Question<AbilitySub> question = question("mode",
+                    "Choose for " + StateJson.name(ability.getHostCard(), player) + ".");
+            for (final AbilitySub mode : possible) {
+                final List<AbilitySub> together = new ArrayList<>(chosen);
+                together.add(mode);
+                if (!allowRepeat && chosen.contains(mode) || pawprints && pawprints(mode) > left
+                        || !canPayFor(ability, together)) {
+                    continue;
+                }
+                final String cost = mode.hasParam("ModeCost")
+                        ? new Cost(mode.getParam("ModeCost"), false).toSimpleString().strip() : "";
+                question.option(mode, "mode", (cost.isEmpty() ? "" : cost + ": ") + mode, null, data -> {
+                    Effects.describe(data, Effects.main(mode), player);
+                    data.addProperty("cost", cost);
+                });
+            }
+            if (question.size() == 0) {
+                break;
+            }
+            final List<AbilitySub> picked = question.ask(pawprints || chosen.size() >= min ? 0 : 1, 1);
+            if (picked.isEmpty()) {
+                break;
+            }
+            chosen.add(picked.get(0));
+            left -= pawprints ? pawprints(picked.get(0)) : 1;
         }
-        final Question<AbilitySub> question = question("mode", "Choose for " + ability.getHostCard().getName() + ".");
-        for (final AbilitySub mode : possible) {
-            question.option(mode, "mode", mode.toString(), null, data -> {
-                Effects.describe(data, Effects.main(mode), player);
-            });
-        }
-        return question.ask(Math.min(min, possible.size()), num);
+        return chosen;
+    }
+
+    private static int pawprints(final AbilitySub mode) {
+        return Integer.parseInt(mode.getParam("Pawprint"));
     }
 
     @Override
@@ -363,24 +437,20 @@ final class ExternalController extends PlayerControllerAi {
         if (!botDecides()) {
             return super.announceRequirements(ability, min, max, announce);
         }
-        int most = max;
-        if ("X".equals(announce)) {
-            final Cost cost = ability.getPayCosts();
-            if (cost.hasManaCost() && cost.getCostMana().getAmountOfX() > 0) {
-                most = Math.min(most, withAi(() -> ComputerUtilMana.determineLeftoverMana(ability, player, false)));
+        final List<Integer> values = "X".equals(announce) ? valuesOfX(ability, min, max) : new ArrayList<>();
+        if (!"X".equals(announce)) {
+            for (int value = min; value <= max && values.size() < MOST_NUMBERS; value++) {
+                values.add(value);
             }
-            final Integer other = cost.getMaxForNonManaX(ability, player, false);
-            most = other == null ? most : Math.min(most, other);
         }
-        if (most < min) {
+        if (values.isEmpty()) {
             return null;
         }
         final Question<Integer> question = question("number",
                 "Choose " + announce + " for " + ability.getHostCard().getName() + ".");
-        for (int value = min; value <= most && question.size() < MOST_NUMBERS; value++) {
-            final int number = value;
-            question.option(number, "number", announce + " = " + number, null, data -> {
-                data.addProperty("value", number);
+        for (final int value : values) {
+            question.option(value, "number", announce + " = " + value, null, data -> {
+                data.addProperty("value", value);
                 Effects.describe(data, ability, player);
             });
         }
@@ -397,7 +467,7 @@ final class ExternalController extends PlayerControllerAi {
         final Question<SpellAbility> question = question("cost", "How do you want to pay for " + card.getName() + "?");
         for (final SpellAbility ability : abilities) {
             if (withAi(() -> affordableWithTargets(ability))) {
-                question.option(ability, "cost", String.valueOf(ability.getPayCosts()), null,
+                question.option(ability, "cost", "Pay " + price(ability), null,
                         data -> Effects.describe(data, ability, player));
             }
         }
@@ -414,8 +484,10 @@ final class ExternalController extends PlayerControllerAi {
                 "Pay extra for " + ability.getHostCard().getName() + "?");
         for (final OptionalCostValue cost : costs) {
             if (withAi(() -> affordableWithTargets(GameActionUtil.addOptionalCosts(ability, List.of(cost))))) {
-                question.option(cost, "optional_cost", String.valueOf(cost), null,
-                        data -> Effects.describe(data, ability, player));
+                question.option(cost, "optional_cost", String.valueOf(cost), null, data -> {
+                    Effects.describe(data, ability, player);
+                    data.addProperty("cost", cost.getCost().toSimpleString().strip());
+                });
             }
         }
         if (question.size() == 0) {
@@ -429,10 +501,28 @@ final class ExternalController extends PlayerControllerAi {
         return chosen;
     }
 
+    /** Lets the bot choose which cards it discards or sacrifices to pay for something; see {@link BotCosts}. */
     @Override
-    public int chooseNumberForKeywordCost(final SpellAbility ability, final Cost cost, final KeywordInterface keyword,
-                                          final String prompt, final int max) {
-        return delegate("keyword_cost", () -> super.chooseNumberForKeywordCost(ability, cost, keyword, prompt, max));
+    public CostDecisionMakerBase getCostDecisionMaker(final Player payer, final SpellAbility ability,
+                                                      final boolean effect, final String prompt) {
+        return botDecides() ? new BotCosts(this, payer, ability, effect)
+                : super.getCostDecisionMaker(payer, ability, effect, prompt);
+    }
+
+    /** Carries out a trigger or a replacement effect, and pays its cost. The bot has already agreed to it. */
+    @Override
+    public void playSpellAbilityNoStack(final SpellAbility ability, final boolean mayChooseTargets) {
+        if (botDecides()) {
+            PlaySpellAbility.playSpellAbilityNoStack(this, player, ability, !mayChooseTargets);
+        } else {
+            super.playSpellAbilityNoStack(ability, mayChooseTargets);
+        }
+    }
+
+    @Override
+    public boolean playTrigger(final Card host, final WrappedAbility trigger, final boolean isMandatory) {
+        return botDecides() ? PlaySpellAbility.playSpellAbilityNoStack(this, player, trigger, false)
+                : super.playTrigger(host, trigger, isMandatory);
     }
 
     /** Puts this player's triggers on the stack. Forge's AI orders them; the bot chooses their modes and targets. */
@@ -472,6 +562,17 @@ final class ExternalController extends PlayerControllerAi {
         if (!botDecides() || ability == null) {
             return super.confirmAction(ability, mode, message, options, shown, params);
         }
+        if (options != null && options.size() == 2) {
+            // Not yes or no, but one or the other, such as the top or the bottom of a library.
+            final Question<Boolean> question = question("either", message);
+            for (final boolean answer : new boolean[] {true, false}) {
+                question.option(answer, "either", options.get(answer ? 0 : 1), null, data -> {
+                    data.addProperty("ability", String.valueOf(ability));
+                    Effects.describe(data, ability, player);
+                });
+            }
+            return question.askOne();
+        }
         return confirm(message, ability);
     }
 
@@ -489,7 +590,7 @@ final class ExternalController extends PlayerControllerAi {
     // ---- Choosing cards ----
 
     /** Asks for cards from a list that this player may look at. */
-    private CardCollection chooseCards(final String kind, final String prompt, final SpellAbility ability,
+    CardCollection chooseCards(final String kind, final String prompt, final SpellAbility ability,
                                        final Iterable<Card> from, final int min, final int max) {
         final Question<Card> question = question(kind, prompt);
         for (final Card card : from) {
@@ -607,9 +708,9 @@ final class ExternalController extends PlayerControllerAi {
         return blockers;
     }
 
-    private static JsonArray ids(final List<Card> cards) {
+    private JsonArray ids(final List<Card> cards) {
         final JsonArray ids = new JsonArray();
-        cards.forEach(card -> ids.add(card.getId()));
+        cards.forEach(card -> ids.add(StateJson.id(card, player)));
         return ids;
     }
 
@@ -652,83 +753,10 @@ final class ExternalController extends PlayerControllerAi {
         }
     }
 
-    // ---- Still made by Forge's AI, and counted ----
-
-    @Override
-    public <T extends GameEntity> T chooseSingleEntityForEffect(final FCollectionView<T> options,
-            final DelayedReveal reveal, final SpellAbility ability, final String title, final boolean optional,
-            final Player related, final Map<String, Object> params) {
-        return delegate("choose_for_effect",
-                () -> super.chooseSingleEntityForEffect(options, reveal, ability, title, optional, related, params));
-    }
-
-    @Override
-    public <T extends GameEntity> List<T> chooseEntitiesForEffect(final FCollectionView<T> options, final int min,
-            final int max, final DelayedReveal reveal, final SpellAbility ability, final String title,
-            final Player related, final Map<String, Object> params) {
-        return delegate("choose_for_effect",
-                () -> super.chooseEntitiesForEffect(options, min, max, reveal, ability, title, related, params));
-    }
-
-    @Override
-    public CardCollectionView chooseCardsForEffect(final CardCollectionView options, final SpellAbility ability,
-            final String title, final int min, final int max, final boolean optional,
-            final Map<String, Object> params) {
-        return delegate("choose_for_effect",
-                () -> super.chooseCardsForEffect(options, ability, title, min, max, optional, params));
-    }
-
-    @Override
-    public Card chooseSingleCardForZoneChange(final ZoneType destination, final List<ZoneType> origin,
-            final SpellAbility ability, final CardCollection options, final DelayedReveal reveal, final String prompt,
-            final boolean optional, final Player decider) {
-        return delegate("search", () -> super.chooseSingleCardForZoneChange(destination, origin, ability, options,
-                reveal, prompt, optional, decider));
-    }
-
-    @Override
-    public boolean playSaFromPlayEffect(final SpellAbility ability) {
-        return delegate("free_cast", () -> super.playSaFromPlayEffect(ability));
-    }
-
-    @Override
-    public boolean payCostToPreventEffect(final Cost cost, final SpellAbility ability, final boolean alreadyPaid,
-            final FCollectionView<Player> payers) {
-        return delegate("pay_to_prevent", () -> super.payCostToPreventEffect(cost, ability, alreadyPaid, payers));
-    }
-
-    @Override
-    public boolean confirmReplacementEffect(final ReplacementEffect effect, final SpellAbility ability,
-            final GameEntity affected, final String prompt) {
-        return delegate("replacement_effect",
-                () -> super.confirmReplacementEffect(effect, ability, affected, prompt));
-    }
-
-    @Override
-    public int chooseNumber(final SpellAbility ability, final String title, final int min, final int max) {
-        return delegate("number_for_effect", () -> super.chooseNumber(ability, title, min, max));
-    }
-
-    @Override
-    public boolean chooseBinary(final SpellAbility ability, final String prompt, final BinaryChoiceType kind,
-            final Boolean standard) {
-        return delegate("binary_for_effect", () -> super.chooseBinary(ability, prompt, kind, standard));
-    }
-
-    @Override
-    public Map<Card, Integer> assignCombatDamage(final Card attacker, final CardCollectionView blockers,
-            final CardCollectionView remaining, final int damage, final GameEntity defender, final boolean override) {
-        if (blockers.size() < 2 && !attacker.hasKeyword(Keyword.TRAMPLE)) {
-            return super.assignCombatDamage(attacker, blockers, remaining, damage, defender, override);
-        }
-        return delegate("combat_damage",
-                () -> super.assignCombatDamage(attacker, blockers, remaining, damage, defender, override));
-    }
-
     // ---- Words ----
 
     private String name(final Card card) {
-        return StateJson.card(card, player).get("name").getAsString();
+        return StateJson.name(card, player);
     }
 
     private String nameAndSide(final Card card, final boolean mine) {

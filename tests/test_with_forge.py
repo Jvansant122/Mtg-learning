@@ -95,7 +95,7 @@ def test_bots_never_see_hidden_cards(forge, decks):
         ]
         ever_shown[decision.seat] |= shown
         text = json.dumps(decision.to_json())
-        leaked = {name for name in secret - shown if json.dumps(name) in text}
+        leaked = {name for name in secret - shown if json.dumps(name)[1:-1] in text}
         assert not leaked, f"{leaked} in a {decision.kind} decision"
         seen.append(decision.kind)
 
@@ -105,10 +105,25 @@ def test_bots_never_see_hidden_cards(forge, decks):
     assert len(seen) > 20
 
 
-def test_a_game_that_takes_too_long_is_a_draw(forge, decks):
-    result = forge.play([Seat("a", decks[0], play_bot()), Seat("b", decks[1])], 1, max_turns=4)
+@pytest.mark.parametrize("bot", [play_bot(), None], ids=["bot", "forge-ai"])
+def test_a_game_that_takes_too_long_is_a_draw(forge, decks, bot):
+    result = forge.play([Seat("a", decks[0], bot), Seat("b", decks[1])], 1, max_turns=4)
     assert result.winner is None
     assert result.turns <= 5
+
+
+def test_bots_choose_what_they_discard_and_sacrifice_as_a_cost(forge):
+    spells = deck(Mountain=10, Swamp=10, Thrill_of_Possibility=6, Eaten_Alive=6, Infestation_Sage=8)
+    prompts = Counter()
+    for seed in range(3):
+        result = forge.play(
+            [Seat("a", spells, Eager(seed=seed)), Seat("b", spells, Eager(seed=seed + 9))],
+            seed,
+            on_choice=lambda bot, decision, choice: prompts.update([decision.prompt]),
+        )
+        assert not any("cost_cards" in counts for counts in result.delegated)
+    assert prompts["Which cards do you discard to pay for Thrill of Possibility?"]
+    assert prompts["What do you sacrifice to pay for Eaten Alive?"]
 
 
 def test_bots_decide_modes_targets_x_kicker_and_scry(forge):
@@ -142,3 +157,101 @@ def test_bots_decide_modes_targets_x_kicker_and_scry(forge):
         )
     wanted = {"mulligan", "priority", "target", "mode", "number", "optional_cost", "scry", "confirm"}
     assert wanted | {"attack", "block"} <= kinds.keys()
+
+
+def watch_bots(forge, one, other, seeds):
+    """Every decision of our playing bot on both sides, as (decision, choice, game log)."""
+    seen = []
+    for seed in seeds:
+        game = []
+        result = forge.play(
+            [Seat("a", one, play_bot()), Seat("b", other, play_bot())],
+            seed,
+            on_choice=lambda bot, decision, choice, game=game: game.append((decision, choice)),
+        )
+        seen += [(decision, choice, result.log) for decision, choice in game]
+    return seen
+
+
+def test_divided_damage_goes_where_the_bot_says(forge):
+    """Two damage among one or two targets: a 2/2 dies only if it gets both."""
+    burn, bears = deck(Mountain=20, Forked_Bolt=20), deck(Forest=20, Grizzly_Bears=20)
+    killed = 0
+    for decision, choice, log in watch_bots(forge, burn, bears, range(2)):
+        if decision.kind == "share" and "Grizzly Bears" in decision.prompt:
+            assert decision.option(choice.picks[0]).text == "2"
+            killed += 1
+            assert any("deals 2 damage to Grizzly Bears" in line for line in log)
+            assert not any("deals 1 damage to Grizzly Bears" in line for line in log)
+    assert killed
+
+
+def test_an_amount_that_gives_away_a_hidden_card_is_left_out(forge):
+    """Riddle of Lightning deals damage equal to the mana value of a card nobody has seen yet."""
+    riddle, bears = deck(Mountain=24, Riddle_of_Lightning=16), deck(Forest=20, Grizzly_Bears=20)
+    targets = [d for d, _, _ in watch_bots(forge, riddle, bears, range(2)) if d.kind == "target"]
+    assert targets
+    assert not any("damage" in option.data for decision in targets for option in decision.options)
+
+
+def test_options_say_what_is_really_on_offer(forge):
+    """Half of an Adventure is not a creature, and a card's owner hears "top or bottom", not "yes or no"."""
+    giants = deck(Mountain=20, Bonecrusher_Giant=20)
+    voyage = deck(Island=20, Uncharted_Voyage=12, Vampire_Gourmand=0, Monastery_Flock=8)
+    seen = watch_bots(forge, giants, [card for card in voyage if card["count"]], range(2))
+    stomps = [o for d, _, _ in seen for o in d.options if o.text == "Cast Stomp"]
+    assert stomps
+    assert not any(o.card["is_creature"] or o.data["effect"] != "DealDamage" for o in stomps)
+    either = [d for d, _, _ in seen if d.kind == "either"]
+    assert either
+    assert {tuple(o.text for o in d.options) for d in either} == {("Top", "Bottom")}
+
+
+def test_bots_choose_what_pays_for_a_trigger(forge):
+    spells = deck(Swamp=17, Vampire_Gourmand=12, Infestation_Sage=11)
+    prompts = Counter(d.prompt for d, _, _ in watch_bots(forge, spells, spells, range(2)))
+    assert prompts["What do you sacrifice to pay for Vampire Gourmand?"]
+
+
+def test_a_face_down_card_is_known_to_its_owner_only(forge):
+    morphs, bears = deck(Plains=20, Island=10, Master_of_Pearls=10), deck(Forest=20, Grizzly_Bears=20)
+    mine, theirs = [], []
+    for decision, _, _ in watch_bots(forge, morphs, bears, range(3)):
+        for side, out in (("me", mine), ("opponent", theirs)):
+            out += [c for c in decision.state[side]["battlefield"] if c.get("face_down")]
+    assert {c["name"] for c in mine} == {"Master of Pearls"}
+    assert {c["name"] for c in theirs} == {"face-down card"}
+    assert all(c["id"] < 0 and not c["mana_cost"] for c in theirs)
+
+
+def test_every_play_on_offer_can_be_completed(forge):
+    """Cards with costs and choices that are easy to offer without checking that they can be paid."""
+    modes = deck(Mountain=14, Swamp=6, Torch_the_Tower=5, Explosive_Derailment=5, Wretched_Confluence=10)
+    taps = deck(Island=18, Interface_Ace=4, Wurmwall_Sweeper=5, Ornithopter=6, Repeal=7)
+    dragons = deck(Mountain=20, Shivan_Dragon=10, Blitz_Automaton=10)
+    kinds: Counter[str] = Counter()
+    pumps = 0
+    for seed, (one, other) in enumerate([(modes, taps), (dragons, modes), (taps, dragons)]):
+        game: Counter[tuple[int, str]] = Counter()
+
+        def watch(bot, decision, choice, game=game):
+            kinds.update([decision.kind])
+            for pick in choice.picks:
+                game[decision.state["turn"], decision.option(pick).text] += 1
+
+        seats = [Seat("a", one, Eager(seed=seed)), Seat("b", other, Eager(seed=seed + 9))]
+        assert forge.play(seats, seed, on_choice=watch).notices == 0
+        pumps = max([pumps, *(n for (_, text), n in game.items() if text.startswith("Shivan Dragon: {R}"))])
+    assert {"mode", "tap", "number"} <= kinds.keys()
+    assert pumps > 4
+
+
+def test_a_bot_that_always_mulligans_still_gets_a_game(forge, decks):
+    class Picky(RandomBot):
+        def choose(self, decision: Decision) -> Choice:
+            if decision.kind == "mulligan":
+                return Choice((1,), Explanation(""))
+            return super().choose(decision)
+
+    result = forge.play([Seat("a", decks[0], Picky(seed=1)), Seat("b", decks[1])], 1)
+    assert result.turns > 0

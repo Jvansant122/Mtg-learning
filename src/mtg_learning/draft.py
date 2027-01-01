@@ -30,7 +30,8 @@ def pick_decision(
         seat=seat,
         prompt=f"Pack {round_number}, pick {pick}: which card do you take?",
         options=tuple(Option(i, "card", card["name"], data={"card": card}) for i, card in enumerate(pack)),
-        state={"set": set_code, "round": round_number, "pick": pick, "pool": list(pool)},
+        state={"round": round_number, "pick": pick, "pool": list(pool)},
+        set_code=set_code,
     )
 
 
