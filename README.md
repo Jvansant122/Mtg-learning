@@ -40,14 +40,17 @@ On Windows, write `.venv\Scripts\` instead of `.venv/bin/`.
   another set, `--seed 2` for another draft, or `--opponent handset` to let the bot play itself.
 - `show` prints what the bot did and why. Add `--seat 0` for everyone's decisions.
 
-Two more commands measure and train the bots:
+Three more commands measure and train the bots and show what they have learned:
 
 ```
 .venv/bin/mtgl evaluate play --games 40
-.venv/bin/mtgl train play --set FDN EOE --episodes 200
+.venv/bin/mtgl train play --set FDN EOE --games 1000
 .venv/bin/mtgl weights data/weights/play.json
 .venv/bin/mtgl evaluate play --games 40 --weights data/weights/play.json
 ```
+
+`play` stands for the playing bot; `draft` does the same for the drafting bot. A thousand games take about half an hour
+with `--workers 2`. ([How they learn](docs/architecture.md#learning-from-games))
 
 What a bot learns is kept in two parts: general Magic knowledge that every set shares, and a small part for each set.
 Training on several sets at once teaches it to tell the two apart.

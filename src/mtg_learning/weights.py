@@ -10,8 +10,8 @@ differs ("but less so in this one"), and it alone holds knowledge about single c
 bot has never trained on, the set part is empty and general knowledge does the work.
 
 On its own this split could be made in endless ways, because anything can be moved from one part to
-the other. Training settles it by pulling the set parts towards zero (see `training.py`), so that
-whatever holds across sets ends up in the general part.
+the other. Training settles it by pulling the set parts harder towards zero (see `evidence.py`), so
+that whatever holds across sets ends up in the general part.
 """
 
 from __future__ import annotations
@@ -34,6 +34,11 @@ class Weights:
     def __init__(self, general: Mapping[str, float]) -> None:
         self.general = dict(general)
         self.by_set: dict[str, dict[str, float]] = {}
+
+    def copy(self) -> Weights:
+        out = Weights(self.general)
+        out.by_set = {code: dict(part) for code, part in self.by_set.items()}
+        return out
 
     def parts(self, name: str, set_code: str) -> tuple[float, float]:
         """A fact's weight as (general, particular to this set)."""

@@ -41,13 +41,33 @@ The general part is shared by all sets. Each set has its own small part, which s
 the only place for knowledge about single cards. In a set the bot has never trained on, the general part works alone.
 
 It is the same idea as splitting a value into a state part and an advantage part, and it has the same catch: the split
-is not unique, because anything could be moved from one part to the other. Training settles it by letting each set's
-part fade a little after every episode. What helps everywhere survives only in the general part, and across sets the
-differences cancel out. That takes training on several sets at once. From one set alone nobody can tell general Magic
-from that set, so then only the set's own part moves, and the bot cannot get worse at other sets.
+is not unique, because anything could be moved from one part to the other. Training settles it by asking for four
+times as much evidence before it changes a set's part as before it changes the general part. So what helps everywhere
+ends up in the general part, and only what really differs stays with a set. That takes training on several sets at
+once. From one set alone nobody can tell general Magic from that set, so then only the set's own part moves, and the
+bot cannot get worse at other sets.
 
 Explanations keep the two apart. A reason says how much of it is particular to the set, and `mtgl weights FILE` lists
 what each part has learned.
+
+## Learning from games
+
+A game has one result and more than a hundred choices, and the result is mostly luck. Moving every choice by the result
+would take a huge number of games. Three things make a small number go further:
+
+- **Small steps get small credit** ([`training.py`](../src/mtg_learning/training.py)). For the playing bot, an estimate
+  of who is ahead is fitted to life totals, boards, hands and lands ([`win_chance.py`](../src/mtg_learning/win_chance.py)).
+  A choice was good if the bot's chances rose in the next turn or so, and not because the game was won ten turns
+  later. For the drafting bot, the eight decks of a draft all play each other, and a win is credited to the cards that
+  the winner's deck had and the loser's had not.
+- **Choices are compared with the alternatives.** What counts is how the chosen option differs from what the bot would
+  have done on average.
+- **The weights it starts from are believed until games say otherwise** ([`evidence.py`](../src/mtg_learning/evidence.py)).
+  All games are added up, and least squares finds the change of weights that best explains what the old weights did not.
+  Changes are pulled towards zero. How hard is settled by testing what one half of the games teaches on the other half.
+  If nothing holds up there, nothing changes.
+
+The playing bot learns by playing itself, with a little randomness in its choices so that there is something to compare.
 
 ## Hidden information
 

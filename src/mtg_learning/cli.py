@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+from collections.abc import Iterable
 from pathlib import Path
 from statistics import mean
 
@@ -13,6 +14,7 @@ from . import play_bot as play_bot_module
 from . import records
 from .arena import (
     Engines,
+    Lesson,
     MakeBot,
     compare_drafters,
     evaluate,
@@ -27,7 +29,7 @@ from .draft_bot import draft_bot
 from .forge import Forge, ForgeError, Seat
 from .play_bot import play_bot
 from .setup_forge import Install, SetupError, set_up
-from .training import Reinforce
+from .training import DraftTrainer, PlayTrainer
 from .transcript import transcript
 from .weights import CARD, Weights, WeightsError
 
@@ -36,6 +38,8 @@ SET = {"default": DEFAULT_SET, "help": f"set code to draft (default {DEFAULT_SET
 PLAYERS = {"choices": ["forge", "handset", "random"], "default": "forge"}
 #: Far from where training starts, so that a bot is not measured on the drafts it learned from.
 EVALUATION_SEED = 1_000_000
+#: Changes of weight to print after each batch.
+SHOWN_CHANGES = 6
 WHO = "Forge's AI, our playing bot with its hand-set weights, or random play"
 
 
@@ -100,14 +104,23 @@ def parser() -> argparse.ArgumentParser:
 
     command = commands.add_parser("train", help="improve a bot's weights from results")
     what = command.add_subparsers(required=True, metavar="WHAT")
-    play = what.add_parser("play", help="the playing bot; one game at a time")
-    play.add_argument("--opponent", **PLAYERS, help=f"who to play against: {WHO}")
-    play.add_argument("--episodes", type=int, default=200, help="games to learn from")
+    play = what.add_parser("play", help="the playing bot, from its games")
+    play.add_argument(
+        "--opponent",
+        choices=["self", *PLAYERS["choices"]],
+        default="self",
+        help=f"who to play against: the learner itself (learns from both sides), {WHO}",
+    )
+    play.add_argument("--games", type=int, default=1000, help="games to learn from")
+    play.add_argument("--batch", type=int, default=200, help="games between two updates")
     play.add_argument("--out", type=Path, default=Path("data/weights/play.json"))
     play.set_defaults(run=learn_to_play)
-    draft = what.add_parser("draft", help="the drafting bot; one draft and seven games at a time")
-    draft.add_argument("--pilot", **PLAYERS, help=f"who plays the decks out: {WHO}")
-    draft.add_argument("--episodes", type=int, default=50, help="drafts to learn from")
+    draft = what.add_parser("draft", help="the drafting bot, from games between drafted decks")
+    draft.add_argument(
+        "--pilot", choices=PLAYERS["choices"], default="handset", help=f"who plays the decks out: {WHO}"
+    )
+    draft.add_argument("--drafts", type=int, default=100, help="drafts to learn from, of 28 games each")
+    draft.add_argument("--batch", type=int, default=20, help="drafts between two updates")
     draft.add_argument("--out", type=Path, default=Path("data/weights/draft.json"))
     draft.set_defaults(run=learn_to_draft)
     for command in (play, draft):
@@ -119,8 +132,8 @@ def parser() -> argparse.ArgumentParser:
             help="set codes; one set teaches only about that set, several also teach general Magic",
         )
         many_games(command, seed=1)
-        command.add_argument("--learning-rate", type=float, default=0.1)
-        command.add_argument("--temperature", type=float, default=1.0, help="how much the bot experiments")
+        heat = 0.7 if command is play else 1.0
+        command.add_argument("--temperature", type=float, default=heat, help="how much the bot experiments")
         command.add_argument("--weights", type=Path, help="weights to start from")
 
     command = commands.add_parser("weights", help="show what a bot has learned, in general and per set")
@@ -214,44 +227,65 @@ def evaluate_draft(options: argparse.Namespace) -> None:
             results.append(pair)
             print(f"{len(results)}/{options.drafts}", file=sys.stderr)
     for title, scores in zip(("this drafter", "hand-set drafter"), zip(*results, strict=True), strict=True):
-        print(f"{title}: its decks won {(1 + mean(scores)) / 2:.0%} of their games")
-    low, high = mean_interval([(a - b) / 2 for a, b in results])
+        print(f"{title}: its decks won {mean(scores):.0%} of their games")
+    low, high = mean_interval([a - b for a, b in results])
     print(f"difference in the same drafts: {low:+.0%} to {high:+.0%} (95% interval, {len(results)} drafts)")
 
 
 def learn_to_play(options: argparse.Namespace) -> None:
-    learn(options, play_bot_module.WEIGHTS, train_play, player(options.opponent))
+    trainer = PlayTrainer(
+        weights(play_bot_module.WEIGHTS, options.weights), learn_general=len(set(options.set)) > 1
+    )
+    itself = options.opponent == "self"
+    with Engines(Install.default(), options.workers) as engines:
+        lessons = train_play(
+            engines,
+            trainer,
+            None if itself else player(options.opponent),
+            options.set,
+            options.games,
+            options.seed,
+            itself=itself,
+            batch=options.batch,
+            temperature=options.temperature,
+        )
+        report(lessons, trainer.weights, options.out)
 
 
 def learn_to_draft(options: argparse.Namespace) -> None:
-    learn(options, draft_bot_module.WEIGHTS, train_draft, player(options.pilot))
-
-
-def learn(options: argparse.Namespace, start: dict[str, float], train, other: MakeBot | None) -> None:
-    trainer = Reinforce(
-        weights(start, options.weights),
-        learn_general=len(set(options.set)) > 1,
-        learning_rate=options.learning_rate,
+    trainer = DraftTrainer(
+        weights(draft_bot_module.WEIGHTS, options.weights), learn_general=len(set(options.set)) > 1
     )
     with Engines(Install.default(), options.workers) as engines:
-        lessons = train(
+        lessons = train_draft(
             engines,
             trainer,
-            other,
+            player(options.pilot),
             options.set,
-            options.episodes,
+            options.drafts,
             options.seed,
+            batch=options.batch,
             temperature=options.temperature,
         )
-        for number, lesson in enumerate(lessons, start=1):
-            average = trainer.average_reward[lesson.set_code]
-            print(
-                f"{number}/{options.episodes} {lesson.set_code}: reward {lesson.reward:+.2f}, "
-                f"average {average:+.2f}",
-                flush=True,
-            )
-            trainer.weights.save(options.out)
-    print(f"Saved the weights to {options.out}.")
+        report(lessons, trainer.weights, options.out)
+
+
+def report(lessons: Iterable[Lesson], learned: Weights, out: Path) -> None:
+    """Saves the weights after every batch and says what the games showed so far."""
+    games = 0
+    for lesson in lessons:
+        games += lesson.games
+        found = lesson.finding
+        won = "" if lesson.won is None else f"won {lesson.won:.0%} of the last {lesson.games}; "
+        print(
+            f"{games} games: {won}a point of score is worth {found.worth:.2%} win chance; "
+            f"what was learned explains {found.explained:.2%} of the surprises in other games",
+            flush=True,
+        )
+        for (code, name), change in sorted(found.changes.items(), key=lambda c: -abs(c[1]))[:SHOWN_CHANGES]:
+            print(f"  {change / found.worth:+.2f}  {name.removeprefix(CARD)} ({code or 'general'})")
+        learned.save(out)
+    print(f"Saved the weights to {out}.")
 
 
 def show_weights(options: argparse.Namespace) -> None:

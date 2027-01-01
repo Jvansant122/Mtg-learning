@@ -71,6 +71,13 @@ def main_colors(pool: list[dict[str, Any]]) -> set[str]:
     return {color for color, _ in sorted(sorted(strength.items()), key=lambda item: -item[1])[:2]}
 
 
+def card_facts(card: dict[str, Any]) -> Features:
+    """How good a card is in itself, whatever else is in the pool."""
+    if card.get("rating") is None:
+        return {CARD + card["name"]: 1.0, "unrated": 1.0}
+    return {CARD + card["name"]: 1.0, "rating": round(max(0.0, card["rating"]) / 10, 2)}
+
+
 def features(decision: Decision, option: Option, picked: tuple[int, ...]) -> Features:
     card = option.card
     pool: list[dict[str, Any]] = decision.state["pool"]
@@ -78,12 +85,7 @@ def features(decision: Decision, option: Option, picked: tuple[int, ...]) -> Fea
     mana_value = card.get("mana_value", 0)
     if card.get("is_basic"):
         return {"basic_land": 1.0}
-    out: Features = {CARD + card["name"]: 1.0}
-    if card.get("rating") is None:
-        out["unrated"] = 1.0
-    else:
-        out["rating"] = round(max(0.0, card["rating"]) / 10, 2)
-
+    out = card_facts(card)
     symbols = mana_symbols(card)
     if not symbols:
         out["colorless"] = 1.0

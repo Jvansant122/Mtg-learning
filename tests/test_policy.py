@@ -1,12 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-import math
-
-import pytest
 from helpers import decision, texts
 
 from mtg_learning.contract import Option
-from mtg_learning.policy import LinearPolicy, Step, softmax
-from mtg_learning.training import Episode, Reinforce, log_probability_gradient
+from mtg_learning.policy import LinearPolicy
 from mtg_learning.weights import Weights
 
 
@@ -71,52 +67,3 @@ def test_reasons_use_the_features_from_the_moment_of_the_pick():
     bot = LinearPolicy("test", features, Weights({"good": 2.0, "bad": -1.0}), {"good": "good", "bad": "bad"})
     choice = bot.choose(decision("x", options(first={}, second={}), minimum=0, maximum=2))
     assert [(r.about, r.text) for r in choice.explanation.reasons] == [("first", "good"), ("second", "good")]
-
-
-def test_the_training_gradient_matches_a_measured_one():
-    bot = policy(temperature=0.7)
-    step = Step(({"good": 1.0, "bad": 0.5}, {"bad": 2.0}), may_stop=True, taken=0)
-
-    def log_probability():
-        scores = [bot.weights.score(f, "") / bot.temperature for f in (*step.offered, {})]
-        return math.log(softmax(scores)[step.taken])
-
-    gradient = log_probability_gradient(bot, step)
-    general = bot.weights.general
-    for name in ("good", "bad"):
-        before = general[name]
-        general[name] = before + 1e-5
-        up = log_probability()
-        general[name] = before - 1e-5
-        down = log_probability()
-        general[name] = before
-        assert gradient[name] == pytest.approx((up - down) / 2e-5, abs=1e-6)
-
-
-def test_training_learns_to_take_what_is_rewarded():
-    bot = policy({"good": 0.0, "bad": 0.0}, temperature=1.0, seed=3)
-    trainer = Reinforce(bot.weights, learning_rate=0.3)
-    question = decision("x", options(one={"good": 1.0}, two={"bad": 1.0}))
-    for _ in range(300):
-        episode = Episode(bot, "")
-        choice = bot.choose(question)
-        episode.watch(bot, question, choice)
-        trainer.learn(episode, 1.0 if choice.picks == (1,) else -1.0)
-    assert bot.weights.general["bad"] > bot.weights.general["good"] + 1
-
-
-def test_one_odd_episode_cannot_move_the_weights_far():
-    bot = policy(temperature=1.0, seed=1)
-    trainer = Reinforce(bot.weights, learning_rate=1000.0, largest_step=0.2, average_reward={"": 0.0})
-    before = dict(bot.weights.general)
-    question = decision("x", options(one={"good": 1.0}, two={"bad": 1.0}))
-    episode = Episode(bot, "")
-    episode.watch(bot, question, bot.choose(question))
-    trainer.learn(episode, 1.0)
-    after = bot.weights.general
-    assert math.dist(before.values(), after.values()) == pytest.approx(0.2)
-
-
-def test_training_needs_a_bot_that_experiments():
-    with pytest.raises(ValueError, match="temperature"):
-        Episode(policy(), "")

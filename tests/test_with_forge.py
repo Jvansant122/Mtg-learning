@@ -7,14 +7,18 @@ import json
 from collections import Counter
 
 import pytest
+from helpers import OneEngine
 
+from mtg_learning.arena import train_play
 from mtg_learning.baselines import RandomBot
 from mtg_learning.contract import Bot, Choice, Decision, Explanation
 from mtg_learning.draft import build_deck, run_draft
 from mtg_learning.draft_bot import draft_bot
 from mtg_learning.forge import Forge, ForgeError, Seat
-from mtg_learning.play_bot import play_bot
+from mtg_learning.play_bot import WEIGHTS, play_bot
 from mtg_learning.setup_forge import Install, SetupError
+from mtg_learning.training import PlayTrainer
+from mtg_learning.weights import Weights
 
 pytestmark = pytest.mark.forge
 
@@ -78,6 +82,14 @@ def test_the_playing_bot_finishes_games_against_forges_ai(forge, decks):
         result = forge.play([Seat("bot", decks[0], play_bot()), Seat("ai", decks[1])], seed)
         assert result.winner in (0, 1)
         assert result.notices == 0
+
+
+def test_the_playing_bot_learns_from_games_against_itself(forge):
+    trainer = PlayTrainer(Weights(WEIGHTS), learn_general=False)
+    (lesson,) = train_play(OneEngine(forge), trainer, None, ["FDN"], games=2, seed=1, itself=True)
+    assert lesson.games == 2
+    assert lesson.finding.rows > 50
+    assert trainer.weights.general == WEIGHTS
 
 
 def test_bots_never_see_hidden_cards(forge, decks):

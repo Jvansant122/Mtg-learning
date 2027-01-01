@@ -13,9 +13,9 @@ None of the bots is strong yet. In the order we expect to do them:
 2. **Our own deck builder.** Forge builds the decks now, so the drafter is judged partly on Forge's taste.
 3. **The remaining decisions.** Move the questions in the "Forge's AI still decides" table in
    [architecture.md](architecture.md) to the bot, the most frequent ones first.
-4. **Learning more from each game.** Training now moves every choice of a game by that game's result, which is mostly
-   luck. Estimating who is ahead after each choice would say which ones helped. Games are what limits learning: one
-   Forge process plays roughly 10 to 30 a minute.
+4. **More games, more sets.** Games are what limits learning: one Forge process plays roughly 10 to 30 a minute. Most of
+   the bot's rules are about things that are the same in every set, and only training on several sets at once can teach
+   those.
 5. **A stronger player.** Replace the linear policy with a small network over the same options, trained by self-play
    and measured against Forge's AI and older versions of itself. It has to keep explanations true: for example by
    reporting how much its expected result drops without the chosen option, and which facts change its mind.
