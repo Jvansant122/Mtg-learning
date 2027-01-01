@@ -1,0 +1,14 @@
+# Forge install, compiled bridge and run records stay on this machine
+/.forge/
+/runs/
+/data/
+
+__pycache__/
+*.egg-info/
+.venv/
+.pytest_cache/
+.ruff_cache/
+/build/
+/dist/
+.idea/
+.vscode/
