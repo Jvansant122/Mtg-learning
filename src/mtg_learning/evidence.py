@@ -2,9 +2,12 @@
 """Works out from results how far the weights should move, and no further than the results support.
 
 Learning starts from what the bot already believes: its weights say how good each fact is. Results
-then say how much better or worse things went than those beliefs predict, and the weights that best
-explain the difference are found by least squares. Two things keep that honest:
+then say how much better or worse things went than those beliefs predict, and the change of weights
+that best explains the difference is found by least squares. These things keep that honest:
 
+- Results are win chances and weights are points, so first comes what a point is worth. That is worked
+  out for each kind of decision, because a point for an attack and a point for a mulligan are not worth
+  the same.
 - Every change is pulled towards zero (ridge regression), so a fact seen in a handful of games hardly
   moves. A change that is particular to one set is pulled harder than a change for all sets, which is
   what settles the split between general and set knowledge.
@@ -20,12 +23,29 @@ from operator import mul
 
 from .weights import CARD, Features, Weights
 
+#: Facts with this prefix help to explain results but are nothing a bot can choose, such as luck with lands.
+#: They never get a weight.
+CONTROL = "control:"
 #: A change that only holds in one set has to be this much better supported than a general one.
 SET_DOUBT = 4.0
-#: The pulls to choose from: how large a change, in win chance per fact, is thought to be normal.
-NORMAL_CHANGES = (0.002, 0.005, 0.01, 0.02, 0.04)
-#: The least that a point of score may be worth in win chance. Keeps weak evidence from being blown up.
-LEAST_WORTH = 0.002
+NO_DOUBT = 0.01
+#: The pulls to choose from: how large a change, in points per fact, is thought to be normal.
+NORMAL_CHANGES = (0.25, 0.5, 1.0, 2.0, 4.0)
+#: The win chance that a point is assumed to be worth until results say otherwise, and the least it can be.
+USUAL_WORTH = 0.01
+LEAST_WORTH = 0.001
+#: With fewer rows than this, a kind of decision is thought to be about as full of luck as the others.
+FEW_ROWS = 50
+
+
+@dataclass(frozen=True)
+class Scale:
+    """What one kind of decision is like: how much hangs on a point, and how much on luck."""
+
+    #: Win chance that one point of score stands for.
+    worth: float
+    #: The average squared result.
+    luck: float
 
 
 @dataclass
@@ -68,10 +88,33 @@ class Evidence:
         with_itself = sum(value * weights.get(name, 0.0) for name, value in with_facts.items())
         return with_facts, with_result, with_itself
 
+    def left_over(self, weights: Features, scale: Scale) -> Evidence:
+        """What is left to explain once facts x weights is taken out of the results.
+
+        It is on a scale on which evidence from different kinds of decision can be added up: a fact counts
+        by what a point is worth there, and everything by how little luck there is in the results.
+        """
+        with_facts, with_result, with_itself = self.predicted(weights)
+        worth, luck = scale.worth, scale.luck
+        return Evidence(
+            self.rows,
+            (self.squares - 2 * worth * with_result + worth * worth * with_itself) / luck,
+            {
+                name: worth * (value - worth * with_facts[name]) / luck
+                for name, value in self.with_result.items()
+            },
+            {
+                name: {column: value * worth * worth / luck for column, value in row.items()}
+                for name, row in self.together.items()
+            },
+        )
+
 
 #: Evidence per set.
 BySet = dict[str, Evidence]
-#: A change of weight, by (set code or "" for general, fact).
+#: Evidence per (set, kind of decision).
+ByKind = dict[tuple[str, str], Evidence]
+#: A change of weight in points, by (set code or "" for general, fact).
 Changes = dict[tuple[str, str], float]
 
 
@@ -80,11 +123,12 @@ class Finding:
     """What one look at the evidence led to."""
 
     rows: int
-    #: Win chance that one point of score stands for.
-    worth: float
+    #: By kind of decision.
+    scales: dict[str, Scale]
     #: The share of what the old weights left unexplained that the changes explain in games they were not
     #: taken from. Zero means that nothing was worth changing. Results are mostly luck, so this is small.
     explained: float
+    #: All changes since the starting weights.
     changes: Changes
 
 
@@ -95,68 +139,84 @@ class Learner:
         self.weights = weights
         self.learn_general = learn_general
         self.start = weights.copy()
-        self.halves: tuple[BySet, BySet] = ({}, {})
+        self.halves: tuple[ByKind, ByKind] = ({}, {})
 
-    def add(self, set_code: str, facts: Features, result: float, half: int) -> None:
-        """`half` has to be the same for all rows that share their luck, such as those of one game."""
-        self.halves[half % 2].setdefault(set_code, Evidence()).add(facts, result)
+    def add(self, set_code: str, facts: Features, result: float, half: int, kind: str = "") -> None:
+        """`half` has to be the same for all rows that share their luck, such as those of one game.
+
+        Every set needs games in both halves, or what it teaches cannot be judged.
+        """
+        self.halves[half % 2].setdefault((set_code, kind), Evidence()).add(facts, result)
 
     def update(self) -> Finding:
         """Sets the weights to the starting ones plus the changes that all evidence so far supports."""
         both = {
-            code: self.halves[0].get(code, Evidence()).merged(self.halves[1].get(code, Evidence()))
-            for code in self.halves[0].keys() | self.halves[1].keys()
+            key: self.halves[0].get(key, Evidence()).merged(self.halves[1].get(key, Evidence()))
+            for key in sorted(self.halves[0].keys() | self.halves[1].keys())
         }
-        worth = self._worth(both)
-        surprises = [self._surprise(part, worth) for part in (*self.halves, both)]
-        unexplained = sum(s.squares for s in surprises[2].values())
+        if not both:
+            return Finding(0, {}, 0.0, {})
+        scales = self._scales(both)
+        one, other, everything = (self._surprise(part, scales) for part in (*self.halves, both))
         best, gain = None, 0.0
         for normal in NORMAL_CHANGES:
-            explained = sum(
-                explains(tested, self._changes(learned, normal))
-                for learned, tested in ((surprises[0], surprises[1]), (surprises[1], surprises[0]))
+            explained = explains(other, self._changes(one, normal)) + explains(
+                one, self._changes(other, normal)
             )
             if explained > gain:
                 best, gain = normal, explained
-        changes = self._changes(surprises[2], best) if best else {}
-        self._apply(changes, worth)
+        changes = self._changes(everything, best) if best else {}
+        changes = {key: change for key, change in changes.items() if not key[1].startswith(CONTROL)}
+        self._apply(changes)
+        unexplained = sum(s.squares for s in everything.values())
         rows = sum(part.rows for part in both.values())
-        return Finding(rows, worth, gain / unexplained if unexplained else 0.0, changes)
+        return Finding(rows, scales, gain / unexplained if unexplained else 0.0, changes)
 
     def _believed(self, set_code: str, evidence: Evidence) -> Features:
-        return {name: sum(self.start.parts(name, set_code)) for name in evidence.together}
+        return {
+            name: 0.0 if name.startswith(CONTROL) else sum(self.start.parts(name, set_code))
+            for name in evidence.together
+        }
 
-    def _worth(self, parts: BySet) -> float:
-        """How much win chance a point of score has stood for in these games."""
-        agreement = spread = 0.0
-        for code, evidence in parts.items():
+    def _scales(self, parts: ByKind) -> dict[str, Scale]:
+        """How much win chance a point of score has stood for in these games, by kind of decision.
+
+        With few games the answer for a kind stays close to the one for all kinds together, and that one
+        to the usual worth.
+        """
+        sums: dict[str, list[float]] = {}
+        for (code, kind), evidence in parts.items():
             _, with_result, with_itself = evidence.predicted(self._believed(code, evidence))
-            agreement += with_result
-            spread += with_itself
-        return max(LEAST_WORTH, agreement / spread) if spread else LEAST_WORTH
+            of_kind = sums.setdefault(kind, [0.0] * 4)
+            for index, value in enumerate((evidence.rows, evidence.squares, with_result, with_itself)):
+                of_kind[index] += value
+        rows, squares, agreement, spread = (sum(column) for column in zip(*sums.values(), strict=True))
+        luck = squares / rows or 1.0
 
-    def _surprise(self, parts: BySet, worth: float) -> BySet:
-        """The same evidence, with the result replaced by what the starting weights do not explain of it."""
-        out = {}
-        for code, evidence in parts.items():
-            with_facts, with_result, with_itself = evidence.predicted(self._believed(code, evidence))
-            out[code] = Evidence(
-                evidence.rows,
-                evidence.squares - 2 * worth * with_result + worth * worth * with_itself,
-                {name: value - worth * with_facts[name] for name, value in evidence.with_result.items()},
-                evidence.together,
-            )
+        def worth(agreement: float, spread: float, luck: float, guess: float) -> float:
+            doubt = luck / guess**2
+            return max(LEAST_WORTH, (agreement + doubt * guess) / (spread + doubt))
+
+        overall = worth(agreement, spread, luck, USUAL_WORTH)
+        scales = {}
+        for kind, (rows, squares, agreement, spread) in sums.items():
+            own_luck = (squares + FEW_ROWS * luck) / (rows + FEW_ROWS)
+            scales[kind] = Scale(worth(agreement, spread, own_luck, overall), own_luck)
+        return scales
+
+    def _surprise(self, parts: ByKind, scales: dict[str, Scale]) -> BySet:
+        """Per set, what the starting weights do not explain of the results."""
+        out: BySet = {}
+        for (code, kind), evidence in parts.items():
+            rest = evidence.left_over(self._believed(code, evidence), scales[kind])
+            out[code] = out[code].merged(rest) if code in out else rest
         return out
 
     def _changes(self, parts: BySet, normal: float) -> Changes:
         """The best changes if `normal` is a normal size for one."""
-        rows = sum(part.rows for part in parts.values())
-        if not rows:
-            return {}
-        pull = sum(part.squares for part in parts.values()) / rows / normal**2
         keys = [(code, name) for code, part in parts.items() for name in part.together]
         if self.learn_general:
-            shared = {name for _, name in keys if not name.startswith(CARD)}
+            shared = {name for _, name in keys if not name.startswith((CARD, CONTROL))}
             keys = [("", name) for name in sorted(shared)] + keys
         columns: dict[str, list[tuple[int, str, str]]] = {}
         for index, (code, name) in enumerate(keys):
@@ -172,20 +232,23 @@ class Learner:
                 for other, _, other_name in members:
                     if other <= index:
                         matrix[index][other] += row.get(other_name, 0.0)
-        for index, (code, _) in enumerate(keys):
-            matrix[index][index] += pull * (SET_DOUBT if code and self.learn_general else 1.0)
+        for index, (code, name) in enumerate(keys):
+            doubt = (
+                NO_DOUBT if name.startswith(CONTROL) else SET_DOUBT if code and self.learn_general else 1.0
+            )
+            matrix[index][index] += doubt / normal**2
         return dict(zip(keys, solve(matrix, target), strict=True))
 
-    def _apply(self, changes: Changes, worth: float) -> None:
+    def _apply(self, changes: Changes) -> None:
         new = self.start.copy()
         for (code, name), change in changes.items():
             part = new.by_set.setdefault(code, {}) if code else new.general
-            part[name] = part.get(name, 0.0) + change / worth
+            part[name] = part.get(name, 0.0) + change
         self.weights.general, self.weights.by_set = new.general, new.by_set
 
 
 def explains(parts: BySet, changes: Changes) -> float:
-    """How much of the squared surprise in this evidence goes away with the changes. Can be negative."""
+    """How much of the squared surprise in this evidence goes away with the changes. Negative if they hurt."""
     total = 0.0
     for code, evidence in parts.items():
         merged = {

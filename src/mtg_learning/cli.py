@@ -38,7 +38,7 @@ SET = {"default": DEFAULT_SET, "help": f"set code to draft (default {DEFAULT_SET
 PLAYERS = {"choices": ["forge", "handset", "random"], "default": "forge"}
 #: Far from where training starts, so that a bot is not measured on the drafts it learned from.
 EVALUATION_SEED = 1_000_000
-#: Changes of weight to print after each batch.
+#: How many of the largest changes to print after each batch.
 SHOWN_CHANGES = 6
 WHO = "Forge's AI, our playing bot with its hand-set weights, or random play"
 
@@ -134,17 +134,27 @@ def parser() -> argparse.ArgumentParser:
         many_games(command, seed=1)
         heat = 0.7 if command is play else 1.0
         command.add_argument("--temperature", type=float, default=heat, help="how much the bot experiments")
-        command.add_argument("--weights", type=Path, help="weights to start from")
+        command.add_argument(
+            "--weights",
+            type=Path,
+            help="weights to start from; also give a --seed past the games they come from, "
+            "or the same luck counts twice",
+        )
 
     command = commands.add_parser("weights", help="show what a bot has learned, in general and per set")
     command.add_argument("file", type=Path)
-    command.add_argument("--top", type=int, default=10, help="how many lines per part")
+    command.add_argument("--top", type=int, default=10, help="how many lines per part, largest first")
     command.set_defaults(run=show_weights)
     return top
 
 
 def many_games(command: argparse.ArgumentParser, seed: int) -> None:
-    command.add_argument("--seed", type=int, default=seed)
+    command.add_argument(
+        "--seed",
+        type=int,
+        default=seed,
+        help="number of the first draft or game; the same number gives the same packs (default: %(default)s)",
+    )
     command.add_argument("--workers", type=int, default=2, help="Forge processes to run side by side")
 
 
@@ -278,22 +288,33 @@ def report(lessons: Iterable[Lesson], learned: Weights, out: Path) -> None:
         found = lesson.finding
         won = "" if lesson.won is None else f"won {lesson.won:.0%} of the last {lesson.games}; "
         print(
-            f"{games} games: {won}a point of score is worth {found.worth:.2%} win chance; "
-            f"what was learned explains {found.explained:.2%} of the surprises in other games",
+            f"{games} games: {won}what was learned explains {found.explained:.2%} of the surprises in games "
+            f"it was not taken from",
             flush=True,
         )
+        if found.changes:
+            print("  largest changes from the starting weights so far:")
         for (code, name), change in sorted(found.changes.items(), key=lambda c: -abs(c[1]))[:SHOWN_CHANGES]:
-            print(f"  {change / found.worth:+.2f}  {name.removeprefix(CARD)} ({code or 'general'})")
+            print(f"  {change:+.2f}  {name.removeprefix(CARD)} ({code or 'general'})")
         learned.save(out)
     print(f"Saved the weights to {out}.")
 
 
 def show_weights(options: argparse.Namespace) -> None:
     learned = weights({}, options.file)
-    parts = [("General Magic", learned.general)]
-    parts += [(f"Particular to {code}", part) for code, part in sorted(learned.by_set.items())]
+    by_hand = next(
+        (
+            bot.WEIGHTS
+            for bot in (play_bot_module, draft_bot_module)
+            if bot.WEIGHTS.keys() == learned.general.keys()
+        ),
+        {},
+    )
+    general = {name: value - by_hand.get(name, 0.0) for name, value in learned.general.items()}
+    parts = [("General Magic", {name: change for name, change in general.items() if change})]
+    parts += [(f"Only in {code}", part) for code, part in sorted(learned.by_set.items())]
     for title, part in parts:
-        print(f"{title} ({len(part)} weights)")
+        print(f"{title}: {len(part)} weights moved from where they started")
         for name, value in sorted(part.items(), key=lambda item: -abs(item[1]))[: options.top]:
             print(f"  {value:+.2f}  {name.removeprefix(CARD)}")
 

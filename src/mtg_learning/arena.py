@@ -9,8 +9,8 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, as_completed, wait
 from contextlib import contextmanager
-from dataclasses import dataclass, field
-from itertools import combinations, cycle, islice
+from dataclasses import dataclass, field, replace
+from itertools import chain, combinations, count, islice
 from statistics import mean, stdev
 from typing import TypeVar
 
@@ -27,11 +27,13 @@ from .training import (
     Episode,
     PlayedGame,
     PlayTrainer,
-    deck_facts,
+    sum_of_cards,
 )
+from .weights import Weights
 
 #: Makes a bot for one game from a seed.
 MakeBot = Callable[[int], Bot]
+OnChoice = Callable[[Bot, Decision, Choice], None]
 Job = TypeVar("Job")
 Result = TypeVar("Result")
 
@@ -162,22 +164,35 @@ class Engines:
         self.close()
 
 
-def matchups(engines: Engines, set_code: str, games: int, seed: int) -> Iterator[Matchup]:
-    """Drafts decks, then has each pair of decks played twice with the decks swapped.
+@dataclass(frozen=True)
+class Table:
+    """One draft, whose decks then play each other."""
+
+    set_code: str
+    seed: int
+    #: At most one game per seat.
+    games: int
+
+
+def tables(set_code: str, games: int, seed: int) -> Iterator[Table]:
+    """Enough drafts for this many games."""
+    for made in range(0, games, SEATS):
+        yield Table(set_code, seed + made, min(SEATS, games - made))
+
+
+def matchups(forge: Forge, table: Table) -> list[Matchup]:
+    """Drafts decks, then has each pair of decks play twice with the decks swapped.
 
     Swapping takes the decks' strength out of the comparison: what is left is the play.
     """
-    made = 0
-    while made < games:
-        with engines.borrow() as forge:
-            seats = run_draft(forge, [draft_bot() for _ in range(SEATS)], set_code, seed + made)
-            decks = [build_deck(forge, seat.pool, set_code, seed + made) for seat in seats]
-        for one, two in zip(decks[::2], decks[1::2], strict=True):
-            for bot_seat, (mine, theirs) in enumerate(((one, two), (two, one))):
-                if made == games:
-                    return
-                yield Matchup(mine, theirs, bot_seat, seed + made, set_code)
-                made += 1
+    seats = run_draft(forge, [draft_bot() for _ in range(SEATS)], table.set_code, table.seed)
+    pairs = (table.games + 1) // 2
+    decks = [build_deck(forge, seat.pool, table.set_code, table.seed) for seat in seats[: 2 * pairs]]
+    games = []
+    for one, two in zip(decks[::2], decks[1::2], strict=True):
+        for bot_seat, (mine, theirs) in enumerate(((one, two), (two, one))):
+            games.append(Matchup(mine, theirs, bot_seat, table.seed + len(games), table.set_code))
+    return games[: table.games]
 
 
 def play_matchup(
@@ -185,7 +200,7 @@ def play_matchup(
     matchup: Matchup,
     bot: Bot,
     opponent: Bot | None,
-    on_choice: Callable[[Bot, Decision, Choice], None] | None = None,
+    on_choice: OnChoice | None = None,
 ) -> tuple[GameResult, int]:
     """Plays one matchup. Also returns how many decisions the bot under test made."""
     made = 0
@@ -208,12 +223,17 @@ def evaluate(
     """Plays `games` games and yields the score so far after each. Without an opponent, Forge's AI plays."""
     score = Score()
 
-    def play(forge: Forge, job: Matchup) -> tuple[Matchup, GameResult, int]:
-        opponent = make_opponent(job.seed + 1) if make_opponent else None
-        return job, *play_matchup(forge, job, make_bot(job.seed), opponent)
+    def play(forge: Forge, table: Table) -> list[tuple[GameResult, int, int]]:
+        played = []
+        for job in matchups(forge, table):
+            opponent = make_opponent(job.seed + 1) if make_opponent else None
+            result, made = play_matchup(forge, job, make_bot(job.seed), opponent)
+            played.append((result, job.bot_seat, made))
+        return played
 
-    for job, result, made in engines.each(matchups(engines, set_code, games, seed), play):
-        score.add(result, job.bot_seat, made)
+    for played in engines.each(tables(set_code, games, seed), play):
+        for result, bot_seat, made in played:
+            score.add(result, bot_seat, made)
         yield score
 
 
@@ -244,10 +264,13 @@ def train_play(
     With `itself` the learner plays both sides and learns from both.
     """
 
-    def play(forge: Forge, job: Matchup) -> PlayedGame:
-        # A copy, because the weights may be updated while this game is going on.
+    def play(forge: Forge, job: tuple[Table, int]) -> list[PlayedGame]:
+        table, half = job
+        # A copy, because the weights may be updated while these games are going on.
         weights = trainer.weights.copy()
+        return [play_one(forge, weights, matchup, half) for matchup in matchups(forge, table)]
 
+    def play_one(forge: Forge, weights: Weights, job: Matchup, half: int) -> PlayedGame:
         def learner(number: int) -> Episode:
             return Episode(play_bot(weights, temperature=temperature, seed=2 * job.seed + number))
 
@@ -263,12 +286,21 @@ def train_play(
         result, _ = play_matchup(forge, job, me.policy, opponent, watch)
         won = 0.5 if result.winner is None else float(result.winner == job.bot_seat)
         sides = [(me, won)] + ([(other, 1 - won)] if other else [])
-        # The two games with the same pair of decks (see `matchups`) belong together.
-        return PlayedGame(job.set_code, sides, half=(job.seed - job.bot_seat) // 2)
+        return PlayedGame(job.set_code, sides, half)
 
-    streams = cycle([matchups(engines, set_code, games, seed) for set_code in sets])
-    played = engines.each((next(s) for s in islice(streams, games)), play)
-    for some in batches(played, batch):
+    def jobs() -> Iterator[tuple[Table, int]]:
+        """Takes turns between the sets. Every set gets drafts in both halves."""
+        of_sets = [tables(set_code, games, seed) for set_code in sets]
+        left = games
+        for half in count():
+            for of_set in of_sets:
+                if left <= 0:
+                    return
+                table = next(of_set)
+                yield replace(table, games=min(table.games, left)), half
+                left -= table.games
+
+    for some in batches(chain.from_iterable(engines.each(jobs(), play)), batch):
         finding = trainer.learn(some)
         yield Lesson(len(some), None if itself else mean(game.sides[0][1] for game in some), finding)
 
@@ -282,28 +314,38 @@ def train_draft(
     seed: int,
     *,
     batch: int = 20,
-    temperature: float = 0.7,
+    temperature: float = 1.0,
 ) -> Iterator[Lesson]:
-    """Drafts with the learner in every seat, has all decks play each other, and learns from who wins."""
+    """Drafts with the learner in every seat, has all decks play each other, and learns from who wins.
 
-    def draft(forge: Forge, job: tuple[int, str]) -> list[DeckMatch]:
-        number, set_code = job
+    Credit goes to the cards that a player saw, because the rest of the deck had no part in the game.
+    """
+
+    def draft(forge: Forge, job: tuple[int, str, int]) -> list[DeckMatch]:
+        number, set_code, half = job
         weights = trainer.weights.copy()
         table = [
             draft_bot(weights, temperature=temperature, seed=SEATS * number + seat) for seat in range(SEATS)
         ]
         seats = run_draft(forge, table, set_code, number)
         decks = [build_deck(forge, seat.pool, set_code, number) for seat in seats]
-        facts = [deck_facts(deck, seat.pool) for deck, seat in zip(decks, seats, strict=True)]
         matches = []
         for game, (one, other) in enumerate(combinations(range(SEATS), 2)):
             if game % 2:
                 one, other = other, one
-            outcome = play_decks(forge, decks[one], decks[other], make_pilot, set_code, 100 * number + game)
-            matches.append(DeckMatch(set_code, facts[one], facts[other], outcome, half=number))
+            seen = CardsSeen()
+            outcome = play_decks(
+                forge, decks[one], decks[other], make_pilot, set_code, 100 * number + game, seen.watch
+            )
+            cards = (
+                sum_of_cards(seen.by_seat.get(seat) or main_deck(decks[player]), seats[player].pool)
+                for seat, player in enumerate((one, other))
+            )
+            matches.append(DeckMatch(set_code, *cards, outcome, half))
         return matches
 
-    jobs = enumerate(islice(cycle(sets), drafts), start=seed)
+    # Every set needs drafts in both halves.
+    jobs = ((seed + made, sets[made % len(sets)], made // len(sets)) for made in range(drafts))
     for some in batches(engines.each(jobs, draft), batch):
         matches = [match for of_draft in some for match in of_draft]
         yield Lesson(len(matches), None, trainer.learn(matches))
@@ -315,13 +357,43 @@ def batches(items: Iterable[Job], size: int) -> Iterator[list[Job]]:
         yield some
 
 
+def main_deck(deck: list[Card]) -> Counter[str]:
+    names: Counter[str] = Counter()
+    for entry in deck:
+        names[entry["name"]] += entry["count"]
+    return names
+
+
+class CardsSeen:
+    """The cards that reached each seat's hand in one game. Only bots show theirs; Forge's AI does not."""
+
+    def __init__(self) -> None:
+        self._names: dict[int, dict[int, str]] = {}
+
+    def watch(self, _: Bot, decision: Decision, __: Choice) -> None:
+        # Before the first turn the hand may still be sent back.
+        if decision.state["turn"]:
+            hand = {card["id"]: card["name"] for card in decision.state["me"]["hand"]}
+            self._names.setdefault(decision.seat, {}).update(hand)
+
+    @property
+    def by_seat(self) -> dict[int, Counter[str]]:
+        return {seat: Counter(names.values()) for seat, names in self._names.items()}
+
+
 def play_decks(
-    forge: Forge, one: list[Card], other: list[Card], make_pilot: MakeBot | None, set_code: str, seed: int
+    forge: Forge,
+    one: list[Card],
+    other: list[Card],
+    make_pilot: MakeBot | None,
+    set_code: str,
+    seed: int,
+    on_choice: OnChoice | None = None,
 ) -> float:
     """One game between two decks with the same kind of pilot: 1 if the first wins, 0.5 for a draw."""
     pilots = [make_pilot(seed), make_pilot(seed + 1)] if make_pilot else [None, None]
     seats = [Seat("one", one, pilots[0]), Seat("other", other, pilots[1])]
-    result = forge.play(seats, seed, set_code=set_code)
+    result = forge.play(seats, seed, set_code=set_code, on_choice=on_choice)
     return 0.5 if result.winner is None else float(result.winner == 0)
 
 

@@ -49,8 +49,8 @@ Three more commands measure and train the bots and show what they have learned:
 .venv/bin/mtgl evaluate play --games 40 --weights data/weights/play.json
 ```
 
-`play` stands for the playing bot; `draft` does the same for the drafting bot. A thousand games take about half an hour
-with `--workers 2`. ([How they learn](docs/architecture.md#learning-from-games))
+`play` stands for the playing bot. For the drafting bot write `draft`, and count in drafts of 28 games each: `mtgl train
+draft --set FDN EOE --drafts 100`. ([How they learn](docs/architecture.md#learning-from-games))
 
 What a bot learns is kept in two parts: general Magic knowledge that every set shares, and a small part for each set.
 Training on several sets at once teaches it to tell the two apart.

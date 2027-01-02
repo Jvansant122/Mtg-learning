@@ -1,11 +1,22 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 import pytest
-from helpers import OneEngine
+from helpers import OneEngine, creature, land, state
 
-from mtg_learning.arena import Score, matchups, train_draft, win_rate_interval
+from mtg_learning.arena import (
+    CardsSeen,
+    Score,
+    Table,
+    matchups,
+    tables,
+    train_draft,
+    train_play,
+    win_rate_interval,
+)
+from mtg_learning.contract import Decision, Option
 from mtg_learning.draft_bot import draft_bot
 from mtg_learning.forge import GameResult
-from mtg_learning.training import DraftTrainer
+from mtg_learning.play_bot import WEIGHTS
+from mtg_learning.training import DraftTrainer, PlayTrainer
 from mtg_learning.weights import CARD, Weights
 
 
@@ -23,7 +34,7 @@ class FakeForge:
 
 
 def test_each_pair_of_decks_is_played_both_ways_round():
-    games = list(matchups(OneEngine(FakeForge()), "TST", 4, seed=10))
+    games = matchups(FakeForge(), Table("TST", 10, 4))
     assert [(g.bot_deck[0]["name"], g.opponent_deck[0]["name"], g.bot_seat) for g in games] == [
         ("deck 1", "deck 2", 0),
         ("deck 2", "deck 1", 1),
@@ -34,9 +45,10 @@ def test_each_pair_of_decks_is_played_both_ways_round():
 
 
 def test_drafts_again_when_the_decks_run_out():
-    engines = OneEngine(FakeForge())
-    assert len(list(matchups(engines, "TST", 10, seed=10))) == 10
-    assert engines.forge.drafts == [10, 18]
+    forge = FakeForge()
+    games = [game for table in tables("TST", 11, 10) for game in matchups(forge, table)]
+    assert len({game.seed for game in games}) == 11
+    assert forge.drafts == [10, 18]
 
 
 @pytest.mark.parametrize(
@@ -69,16 +81,74 @@ class WinningCard(FakeForge):
         names = [card["name"] for card in pool]
         return [{"name": name, "set": "TST", "count": names.count(name)} for name in ("Good", "Bad")]
 
-    def play(self, seats, seed, *, set_code):
+    def play(self, seats, seed, *, set_code, on_choice):
         one, other = (seat.deck[0]["count"] for seat in seats)
         winner = None if one == other else int(other > one)
         return GameResult(winner, 9, "", (0, 0), (), 0, ({}, {}))
 
 
-def test_the_drafter_learns_from_all_decks_of_a_draft_playing_each_other():
+@pytest.mark.parametrize("sets", [["AAA"], ["AAA", "BBB"]])
+def test_the_drafter_learns_from_all_decks_of_a_draft_playing_each_other(sets):
     weights = Weights(draft_bot().weights.general)
-    trainer = DraftTrainer(weights, learn_general=False)
-    lessons = list(train_draft(OneEngine(WinningCard()), trainer, None, ["TST"], drafts=6, seed=1, batch=4))
-    assert [lesson.games for lesson in lessons] == [4 * 28, 2 * 28]
-    assert lessons[-1].finding.rows == 6 * 28
-    assert weights.by_set["TST"][CARD + "Good"] > weights.by_set["TST"][CARD + "Bad"]
+    trainer = DraftTrainer(weights, learn_general=len(sets) > 1)
+    lessons = list(train_draft(OneEngine(WinningCard()), trainer, None, sets, drafts=8, seed=1, batch=6))
+    assert [lesson.games for lesson in lessons] == [6 * 28, 2 * 28]
+    assert lessons[-1].finding.rows == 8 * 28
+    for half in trainer.learner.halves:
+        assert {set_code for set_code, _ in half} == set(sets)
+    for set_code in sets:
+        assert weights.by_set[set_code][CARD + "Good"] > weights.by_set[set_code][CARD + "Bad"]
+
+
+class WinningChoice(FakeForge):
+    """Asks each player whether to gain or lose life, ten times over. The player with more life wins."""
+
+    def play(self, seats, seed, *, set_code, on_choice):
+        life = [10, 10]
+        for _ in range(10):
+            for seat, player in enumerate(seats):
+                options = (
+                    Option(0, "yes", "gain", data={"card": creature(1, 1, name="Gain")}),
+                    Option(1, "no", "lose"),
+                )
+                here = state(my_life=life[seat], their_life=life[1 - seat], my_turn=seat == 0)
+                question = Decision("confirm", seat, "?", options, here, set_code=set_code)
+                choice = player.bot.choose(question)
+                on_choice(player.bot, question, choice)
+                life[seat] += 1 if choice.picks == (0,) else -1
+        winner = None if life[0] == life[1] else int(life[1] > life[0])
+        return GameResult(winner, 9, "", tuple(life), (), 0, ({}, {}))
+
+
+@pytest.mark.parametrize("sets", [["AAA"], ["AAA", "BBB"]])
+def test_the_player_learns_from_both_sides_of_games_against_itself(sets):
+    learned = []
+
+    class Trainer(PlayTrainer):
+        def learn(self, games):
+            learned.extend(games)
+            return super().learn(games)
+
+    weights = Weights(WEIGHTS | {"say_yes": 0.0})
+    trainer = Trainer(weights, learn_general=len(sets) > 1)
+    engine = OneEngine(WinningChoice())
+    lessons = list(train_play(engine, trainer, None, sets, games=60, seed=1, itself=True, batch=40))
+    assert [(lesson.games, lesson.won) for lesson in lessons] == [(40, None), (20, None)]
+    assert all(sum(result for _, result in game.sides) == 1 for game in learned)
+    for half in trainer.learner.halves:
+        assert {set_code for set_code, _ in half} == set(sets)
+    for set_code in sets:
+        assert weights.score({"say_yes": 1.0}, set_code) > 0.5
+
+
+def test_cards_count_as_seen_once_the_hand_is_kept():
+    seen = CardsSeen()
+
+    def show(turn, *names):
+        hand = [land(name) | {"id": number} for number, name in names]
+        seen.watch(None, Decision("x", 1, "?", (), state(turn=turn, hand=hand)), None)
+
+    show(0, (1, "Sent back"))
+    show(1, (2, "Bear"), (3, "Bear"))
+    show(2, (3, "Bear"), (4, "Bolt"))
+    assert seen.by_seat == {1: {"Bear": 2, "Bolt": 1}}

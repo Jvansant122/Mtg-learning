@@ -60,11 +60,17 @@ def state(**more: Any) -> dict[str, Any]:
         "my_turn": more.pop("my_turn", True),
         "me": {
             "life": more.pop("my_life", 20),
-            "hand": more.pop("hand", []),
+            "hand": (hand := more.pop("hand", [])),
+            "hand_size": len(hand),
             "battlefield": more.pop("my_board", []),
             "available_mana": more.pop("mana", 4),
         },
-        "opponent": {"life": more.pop("their_life", 20), "battlefield": more.pop("their_board", [])},
+        "opponent": {
+            "life": more.pop("their_life", 20),
+            "hand_size": more.pop("their_hand_size", 0),
+            "battlefield": more.pop("their_board", []),
+        },
+        "stack": more.pop("stack", []),
         **more,
     }
 

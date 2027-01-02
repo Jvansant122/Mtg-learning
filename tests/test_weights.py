@@ -10,7 +10,7 @@ from mtg_learning import cli
 from mtg_learning.contract import Option
 from mtg_learning.draft_bot import draft_bot
 from mtg_learning.policy import LinearPolicy
-from mtg_learning.transcript import particular
+from mtg_learning.transcript import set_part
 from mtg_learning.weights import CARD, Weights, WeightsError
 
 
@@ -54,7 +54,7 @@ def test_weights_of_the_other_bot_are_refused(tmp_path, capsys):
     assert cli.main(["weights", str(file)]) == 0
 
 
-def test_reasons_say_which_part_is_particular_to_the_set():
+def test_reasons_say_which_part_was_learned_in_the_set():
     bot = LinearPolicy(
         "test", lambda d, o, p: dict(o.data), Weights({"removal": 2.0}), {"removal": "it is removal"}
     )
@@ -65,6 +65,6 @@ def test_reasons_say_which_part_is_particular_to_the_set():
         ("it is removal", 1.5, -0.5),
         ("what I have learned about Bolt in AAA", 0.7, 0.7),
     ]
-    assert particular({"weight": 1.5, "from_set": -0.5}, "AAA") == " (-0.5 of it is particular to AAA)"
-    assert particular({"weight": 0.7, "from_set": 0.7}, "AAA") == ""
+    assert set_part({"weight": 1.5, "from_set": -0.5}, "AAA") == " (+2.0 in general, -0.5 learned in AAA)"
+    assert set_part({"weight": 0.7, "from_set": 0.7}, "AAA") == ""
     assert [r.from_set for r in bot.choose(question).explanation.reasons] == [0.0]

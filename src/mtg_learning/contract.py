@@ -108,7 +108,7 @@ class Reason:
     about: str
     text: str
     weight: float
-    #: How much of `weight` is knowledge about this set only. The rest is general Magic.
+    #: How much of `weight` was learned for this set only. The rest is the general part.
     from_set: float = 0.0
 
 

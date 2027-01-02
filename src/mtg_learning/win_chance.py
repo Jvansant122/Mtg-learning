@@ -13,28 +13,57 @@ from typing import Any
 
 from .evidence import solve
 
-FACTS = ("life", "danger", "power", "toughness", "creatures", "cards", "lands", "turn")
+#: About each side of the table. Chosen for how well they tell the winner in self-play games they were not
+#: fitted to. Everything that a card can turn into has to be here, or playing that card looks like a loss.
+FACTS = (
+    "life",
+    "race",
+    "power",
+    "evasive_power",
+    "toughness",
+    "creatures",
+    "other_permanents",
+    "cards",
+    "missing_lands",
+    "turn",
+)
+EVASION = {"Flying", "Menace", "Intimidate", "Fear", "Shadow", "Unblockable"}
+ENOUGH_LANDS = 4
 #: How strongly the weights are held near zero when there are few games.
 PULL = 1.0
 
 
-def side(player: dict[str, Any]) -> list[float]:
-    creatures = [c for c in player["battlefield"] if c.get("is_creature")]
+def side(state: dict[str, Any], who: str) -> list[float]:
+    me, other = state[who], state["opponent" if who == "me" else "me"]
+    creatures = [c for c in me["battlefield"] if c.get("is_creature")]
+    # What the other side has put on a creature is there to hold it back.
+    held_back = {c["attached_to"] for c in other["battlefield"] if "attached_to" in c}
+    free = [c for c in creatures if c.get("id") not in held_back]
+    power = sum(max(0, c.get("power", 0)) for c in free)
+    in_play = {c.get("id") for c in me["battlefield"]}
+    being_cast = [
+        item
+        for item in state["stack"]
+        if item["mine"] == (who == "me") and item["card"].get("id") not in in_play
+    ]
     return [
-        player["life"] / 10,
-        max(0, 8 - player["life"]) / 8,
-        sum(max(0, c.get("power", 0)) for c in creatures) / 5,
-        sum(max(0, c.get("toughness", 0)) for c in creatures) / 5,
+        me["life"] / 10,
+        min(2.0, power / max(1, other["life"])),
+        power / 5,
+        sum(max(0, c.get("power", 0)) for c in free if EVASION & set(c["keywords"])) / 5,
+        sum(max(0, c.get("toughness", 0)) for c in free) / 5,
         len(creatures) / 3,
-        player.get("hand_size", 0) / 3,
-        sum(1 for c in player["battlefield"] if c.get("is_land")) / 3,
+        sum(1 for c in me["battlefield"] if not c.get("is_creature") and not c.get("is_land")) / 2,
+        (me["hand_size"] + len(being_cast)) / 3,
+        max(0, ENOUGH_LANDS - sum(1 for c in me["battlefield"] if c.get("is_land"))) / 3,
     ]
 
 
 def facts(state: dict[str, Any]) -> list[float]:
     """My side minus my opponent's, so that both players' chances always add up to one."""
-    mine, theirs = side(state["me"]), side(state["opponent"])
-    return [a - b for a, b in zip(mine, theirs, strict=True)] + [0.5 if state.get("my_turn") else -0.5]
+    mine, theirs = side(state, "me"), side(state, "opponent")
+    turn = 0.0 if not state["turn"] else 0.5 if state["my_turn"] else -0.5
+    return [a - b for a, b in zip(mine, theirs, strict=True)] + [turn]
 
 
 class WinChance:

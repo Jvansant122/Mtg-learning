@@ -5,7 +5,7 @@ import random
 
 import pytest
 
-from mtg_learning.evidence import Evidence, Learner, explains, solve
+from mtg_learning.evidence import CONTROL, Evidence, Learner, explains, solve
 from mtg_learning.weights import CARD, Weights
 
 
@@ -115,6 +115,49 @@ def test_a_change_that_does_not_hold_up_explains_nothing():
         evidence.add({"fact": 1.0}, result)
     assert explains({"AAA": evidence}, {("AAA", "fact"): 0.2}) > 0
     assert explains({"AAA": evidence}, {("AAA", "fact"): -0.2}) < 0
+
+
+def test_what_a_point_is_worth_depends_on_the_kind_of_decision():
+    """Both kinds follow the starting weights exactly, but four times as much hangs on one of them."""
+    weights = Weights({"one": 1.0, "other": -2.0})
+    learner = Learner(weights, learn_general=True)
+    chance = random.Random(4)
+    for number in range(20000):
+        kind, worth = ("big", 0.04) if number % 2 else ("small", 0.01)
+        facts = {name: chance.choice([-1.0, 0.0, 1.0]) for name in weights.general}
+        result = worth * weights.score(facts, "AAA") + chance.gauss(0, 0.3)
+        learner.add("AAA", facts, result, half=number // 2, kind=kind)
+    finding = learner.update()
+    assert finding.scales["big"].worth == pytest.approx(0.04, rel=0.2)
+    assert finding.scales["small"].worth == pytest.approx(0.01, rel=0.35)
+    assert weights.general == pytest.approx({"one": 1.0, "other": -2.0}, abs=0.3)
+
+
+def test_starting_weights_that_say_nothing_do_not_make_changes_explode():
+    """The worth of a point cannot be known here, and dividing by it would give huge weights."""
+    weights = Weights({f"fact {n}": 1.0 for n in range(30)})
+    learner = Learner(weights, learn_general=True)
+    chance = random.Random(6)
+    truth = {"AAA": {name: chance.choice([-0.03, 0.03]) for name in weights.general}}
+    results(learner, truth, rows=1000)
+    learner.update()
+    assert max(abs(value) for value in weights.general.values()) < 6
+
+
+def test_luck_that_can_be_measured_is_accounted_for_and_then_forgotten():
+    """Every `fact` comes with a stroke of luck, which is what really brings the good results."""
+    weights = Weights({"fact": 0.0, "known": 1.0})
+    learner = Learner(weights, learn_general=True)
+    chance = random.Random(7)
+    for number in range(4000):
+        fact, known = chance.choice([0.0, 1.0]), chance.choice([0.0, 1.0])
+        luck = fact + chance.choice([0.0, 1.0])
+        result = 0.1 * luck + 0.01 * known + chance.gauss(0, 0.3)
+        learner.add("AAA", {"fact": fact, "known": known, CONTROL + "luck": luck}, result, half=number)
+    finding = learner.update()
+    assert set(weights.general) == {"fact", "known"}
+    assert all("luck" not in name for _, name in finding.changes)
+    assert abs(weights.general["fact"]) < 2
 
 
 def test_without_evidence_nothing_changes():

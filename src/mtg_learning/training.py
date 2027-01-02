@@ -6,7 +6,9 @@ Both bots learn the same way. Their games become rows of (what was chosen, how t
 
 - For playing, a row is one decision: what set the taken option apart from the others on offer, and how
   much the bot's chance to win rose over the next few decisions (`win_chance.py`).
-- For drafting, a row is one game between two decks: how the cards in the decks differ, and who won.
+- For drafting, a row is one game between two drafted decks: how the cards that the players saw differ,
+  and who won. This teaches how good cards are. The bot's rules about colors, curve and creature count
+  stay as they were set by hand.
 
 What helps in every set ends up in the general weights and what differs in a set's own. That takes
 games from several sets. From one set alone nobody can tell general Magic from that set, so then only
@@ -16,12 +18,13 @@ the set's part moves, and training on one set can never make a bot worse at anot
 from __future__ import annotations
 
 import random
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
 from .contract import Bot, Choice, Decision
 from .draft_bot import card_facts
-from .evidence import Finding, Learner
+from .evidence import CONTROL, Finding, Learner
 from .policy import LinearPolicy, Step, softmax
 from .weights import Features, Weights
 from .win_chance import WinChance, facts
@@ -31,6 +34,7 @@ from .win_chance import WinChance, facts
 CREDIT = 0.9
 #: Situations per player and game that the win chance is fitted to. Neighbours in a game are much alike.
 SITUATIONS = 10
+SPELLS = CONTROL + "spells"
 
 
 def set_apart(policy: LinearPolicy, step: Step) -> Features:
@@ -54,6 +58,7 @@ class Episode:
     policy: LinearPolicy
     situations: list[list[float]] = field(default_factory=list)
     choices: list[Features] = field(default_factory=list)
+    kinds: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if self.policy.temperature <= 0:
@@ -69,6 +74,7 @@ class Episode:
                 row[name] = row.get(name, 0.0) + value
         self.situations.append(facts(decision.state))
         self.choices.append(row)
+        self.kinds.append(decision.kind)
 
 
 @dataclass(frozen=True)
@@ -114,27 +120,36 @@ class PlayTrainer:
             estimate = self.win_chance[game.set_code]
             for episode, result in game.sides:
                 chances = [estimate(situation) for situation in episode.situations]
-                for row, rise in zip(episode.choices, rises(chances, result), strict=True):
+                gains = rises(chances, result)
+                for row, kind, rise in zip(episode.choices, episode.kinds, gains, strict=True):
                     if row:
-                        self.learner.add(game.set_code, row, rise, game.half)
+                        self.learner.add(game.set_code, row, rise, game.half, kind)
         return self.learner.update()
 
 
-def deck_facts(deck: list[dict[str, Any]], pool: list[dict[str, Any]]) -> Features:
-    """What the drafting bot knows about the single cards that made it into a deck, added up."""
-    known = {card["name"]: card for card in pool}
-    out: Features = {}
-    for entry in deck:
-        card = known.get(entry["name"])
-        if card is not None and not card.get("is_basic"):
-            for name, value in card_facts(card).items():
-                out[name] = out.get(name, 0.0) + entry["count"] * value
+def sum_of_cards(cards: Mapping[str, int], pool: list[dict[str, Any]]) -> Features:
+    """What the drafting bot knows about these cards on their own, added up. `cards` counts them by name.
+
+    Basic lands are left out. The number of spells is there so that a player who drew too many lands does
+    not make the few spells they saw look bad.
+    """
+    known = {card["name"]: card for card in pool if not card.get("is_basic")}
+    out: Features = {SPELLS: 0.0}
+    for name, count in cards.items():
+        if name in known:
+            for fact, value in card_facts(known[name]).items():
+                out[fact] = out.get(fact, 0.0) + count * value
+            if not known[name].get("is_land"):
+                out[SPELLS] += count
     return out
 
 
 @dataclass(frozen=True)
 class DeckMatch:
-    """A game between two drafted decks, given by their facts. The result is 1 if the first one won."""
+    """A game between two drafted decks, given by the facts about the cards each player had.
+
+    The result is 1 if the first one won.
+    """
 
     set_code: str
     one: Features

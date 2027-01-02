@@ -41,7 +41,7 @@ class Weights:
         return out
 
     def parts(self, name: str, set_code: str) -> tuple[float, float]:
-        """A fact's weight as (general, particular to this set)."""
+        """A fact's weight as (general part, this set's part)."""
         if name not in self.general and not name.startswith(CARD):
             raise KeyError(f"the fact {name!r} has no general weight")
         return self.general.get(name, 0.0), self.by_set.get(set_code, {}).get(name, 0.0)
