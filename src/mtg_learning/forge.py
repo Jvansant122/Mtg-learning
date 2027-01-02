@@ -67,6 +67,7 @@ class Forge:
             [
                 install.java,
                 f"-Xmx{memory}",
+                "-XX:+ExitOnOutOfMemoryError",
                 # Forge asks for full memory clean-ups during a game; ignoring that makes games faster. The
                 # serial collector keeps engines that run side by side from fighting over the processor.
                 "-XX:+DisableExplicitGC",
