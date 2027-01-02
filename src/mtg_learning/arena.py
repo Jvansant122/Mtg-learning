@@ -5,10 +5,10 @@ from __future__ import annotations
 
 import math
 import queue
+import sys
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, as_completed, wait
-from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from itertools import chain, combinations, count, islice
 from statistics import mean, stdev
@@ -18,7 +18,7 @@ from .contract import Bot, Choice, Decision
 from .draft import SEATS, build_deck, run_draft
 from .draft_bot import draft_bot
 from .evidence import Finding
-from .forge import Card, Forge, GameResult, Seat
+from .forge import Card, Forge, ForgeError, GameResult, Seat
 from .play_bot import play_bot
 from .setup_forge import Install
 from .training import (
@@ -111,39 +111,49 @@ class Engines:
     """Several Forge processes that play side by side. One process can only play one game at a time."""
 
     def __init__(self, install: Install, count: int) -> None:
+        self._install = install
         self._all: list[Forge] = []
         self._free: queue.Queue[Forge] = queue.Queue()
+        self._closed = False
         try:
-            for number in range(count):
-                self._all.append(Forge(install, name=f"bridge-{number + 1}"))
-                self._free.put(self._all[-1])
+            for _ in range(count):
+                self._free.put(self._start())
         except BaseException:
             self.close()
             raise
 
-    @contextmanager
-    def borrow(self) -> Iterator[Forge]:
-        """An engine that nobody else is using; waits until there is one."""
-        forge = self._free.get()
-        try:
-            yield forge
-        finally:
-            self._free.put(forge)
+    def _start(self) -> Forge:
+        self._all.append(Forge(self._install, name=f"bridge-{len(self._all) + 1}"))
+        return self._all[-1]
 
     def each(self, jobs: Iterable[Job], work: Callable[[Forge, Job], Result]) -> Iterator[Result]:
-        """Does `work` for every job on all engines at once, and yields the results as they come in."""
+        """Does `work` for every job on all engines at once, and yields the results as they come in.
+
+        If Forge dies, the job gets one more try with a fresh one, so that a long run does not end there.
+        """
 
         def run(job: Job) -> Result:
-            with self.borrow() as forge:
-                return work(forge, job)
+            forge = self._free.get()
+            try:
+                try:
+                    return work(forge, job)
+                except ForgeError as error:
+                    if forge.running or self._closed:
+                        raise
+                    print(f"Trying once more: {error}", file=sys.stderr)
+                    forge = self._start()
+                    return work(forge, job)
+            finally:
+                self._free.put(forge)
 
-        pool = ThreadPoolExecutor(len(self._all))
+        workers = self._free.qsize()
+        pool = ThreadPoolExecutor(workers)
         running: set[Future[Result]] = set()
         try:
             for job in jobs:
                 running.add(pool.submit(run, job))
-                # Jobs can be costly to think up, so keep only one waiting.
-                if len(running) > len(self._all):
+                # One job is enough to have waiting. Later ones may depend on what these teach.
+                if len(running) > workers:
                     done, running = wait(running, return_when=FIRST_COMPLETED)
                     for one in done:
                         yield one.result()
@@ -154,6 +164,7 @@ class Engines:
             pool.shutdown(wait=False, cancel_futures=True)
 
     def close(self) -> None:
+        self._closed = True
         for forge in self._all:
             forge.close()
 

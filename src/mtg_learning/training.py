@@ -30,7 +30,8 @@ from .weights import Features, Weights
 from .win_chance import WinChance, facts
 
 #: How fast the credit for a decision fades with every later decision. At 0.9, half is gone after seven,
-#: which is about one turn.
+#: which is about one turn. Do not choose it by the share of surprises that gets explained: a short credit
+#: makes results less noisy, so it always looks better there.
 CREDIT = 0.9
 #: Situations per player and game that the win chance is fitted to. Neighbours in a game are much alike.
 SITUATIONS = 10

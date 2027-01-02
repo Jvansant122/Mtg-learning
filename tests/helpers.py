@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
 from typing import Any
 
 from mtg_learning.contract import Decision, Option
@@ -14,10 +13,6 @@ class OneEngine:
 
     def __init__(self, forge: Any) -> None:
         self.forge = forge
-
-    @contextmanager
-    def borrow(self):
-        yield self.forge
 
     def each(self, jobs, work):
         return (work(self.forge, job) for job in jobs)

@@ -86,6 +86,7 @@ class Forge:
             encoding="utf-8",
         )
         self._lines: queue.Queue[str | None] = queue.Queue()
+        self._stopped = False
         threading.Thread(target=self._read, daemon=True).start()
         try:
             ready = self._receive()
@@ -190,6 +191,7 @@ class Forge:
             self._process.stdin.write(json.dumps(message, ensure_ascii=False) + "\n")
             self._process.stdin.flush()
         except OSError as error:
+            self.close()
             raise ForgeError(f"Forge has stopped; see {self.log_path}") from error
 
     def _receive(self) -> dict[str, Any]:
@@ -199,8 +201,7 @@ class Forge:
             self.close()
             raise ForgeError(f"Forge said nothing for {self.silence_limit:g} seconds") from None
         if line is None:
-            # Whoever asks next has to hear it as well.
-            self._lines.put(None)
+            self.close()
             raise ForgeError(f"Forge has stopped; see {self.log_path}")
         return json.loads(line)
 
@@ -210,7 +211,13 @@ class Forge:
             self._lines.put(line)
         self._lines.put(None)
 
+    @property
+    def running(self) -> bool:
+        """Whether Forge can still be asked something."""
+        return not self._stopped
+
     def close(self) -> None:
+        self._stopped = True
         if self._process.poll() is None:
             self._process.kill()
             self._process.wait()

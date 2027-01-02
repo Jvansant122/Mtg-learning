@@ -102,6 +102,23 @@ def test_engines_share_the_work_and_report_a_failure(install):
         assert len(list(engines.each(range(3), work))) == 3
 
 
+def test_a_job_gets_one_more_try_when_forge_dies(install, capsys):
+    tries = []
+
+    def work(forge, job):
+        tries.append(job)
+        seats = [Seat("bot", DECK, play_bot()), Seat("ai", DECK)]
+        dies = job == 9 or (job == 1 and tries.count(1) == 1)
+        return job, forge.play(seats, job, max_turns=0 if dies else 50).winner
+
+    with Engines(install, 2) as engines:
+        assert sorted(engines.each(range(4), work)) == [(0, 1), (1, 1), (2, 1), (3, 1)]
+        assert "once more" in capsys.readouterr().err
+        with pytest.raises(ForgeError, match="Forge has stopped"):
+            list(engines.each([9], work))
+        assert tries.count(9) == 2
+
+
 def test_silence_ends_the_process(install):
     with Forge(install, silence_limit=1.0) as forge:
         with pytest.raises(ForgeError, match="said nothing"):
