@@ -41,6 +41,12 @@ EVALUATION_SEED = 1_000_000
 #: How many of the largest changes to print after each batch.
 SHOWN_CHANGES = 6
 WHO = "Forge's AI, our playing bot with its hand-set weights, or random play"
+#: The same for training and measuring, because a card is as good as the player who plays it.
+PILOT = {
+    "choices": PLAYERS["choices"],
+    "default": "handset",
+    "help": f"who plays the decks out: {WHO} (default: handset)",
+}
 
 
 def main(arguments: list[str] | None = None) -> int:
@@ -96,7 +102,7 @@ def parser() -> argparse.ArgumentParser:
     draft = what.add_parser("draft", help="how the drafting bot's decks do next to the hand-set drafter's")
     draft.add_argument("--set", **SET)
     draft.add_argument("--drafts", type=int, default=20)
-    draft.add_argument("--pilot", **PLAYERS, help=f"who plays the decks out: {WHO}")
+    draft.add_argument("--pilot", **PILOT)
     draft.set_defaults(run=evaluate_draft)
     for command in (play, draft):
         many_games(command, EVALUATION_SEED)
@@ -116,9 +122,7 @@ def parser() -> argparse.ArgumentParser:
     play.add_argument("--out", type=Path, default=Path("data/weights/play.json"))
     play.set_defaults(run=learn_to_play)
     draft = what.add_parser("draft", help="the drafting bot, from games between drafted decks")
-    draft.add_argument(
-        "--pilot", choices=PLAYERS["choices"], default="handset", help=f"who plays the decks out: {WHO}"
-    )
+    draft.add_argument("--pilot", **PILOT)
     draft.add_argument("--drafts", type=int, default=100, help="drafts to learn from, of 28 games each")
     draft.add_argument("--batch", type=int, default=20, help="drafts between two updates")
     draft.add_argument("--out", type=Path, default=Path("data/weights/draft.json"))

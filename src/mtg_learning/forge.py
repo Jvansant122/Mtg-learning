@@ -199,6 +199,8 @@ class Forge:
             self.close()
             raise ForgeError(f"Forge said nothing for {self.silence_limit:g} seconds") from None
         if line is None:
+            # Whoever asks next has to hear it as well.
+            self._lines.put(None)
             raise ForgeError(f"Forge has stopped; see {self.log_path}")
         return json.loads(line)
 

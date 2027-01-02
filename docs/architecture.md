@@ -47,25 +47,28 @@ ends up in the general part, and only what really differs stays with a set. That
 once. From one set alone nobody can tell general Magic from that set, so then only the set's own part moves, and the
 bot cannot get worse at other sets.
 
-Explanations keep the two apart. A reason says how much of it is particular to the set, and `mtgl weights FILE` lists
-what each part has learned.
+Explanations keep the two apart. A reason says how much of it was learned in the set being played, and `mtgl weights
+FILE` lists how far each part has moved from the hand-set weights.
 
 ## Learning from games
 
 A game has one result and more than a hundred choices, and the result is mostly luck. Moving every choice by the result
 would take a huge number of games. Three things make a small number go further:
 
-- **Small steps get small credit** ([`training.py`](../src/mtg_learning/training.py)). For the playing bot, an estimate
-  of who is ahead is fitted to life totals, boards, hands and lands ([`win_chance.py`](../src/mtg_learning/win_chance.py)).
-  A choice was good if the bot's chances rose in the next turn or so, and not because the game was won ten turns
-  later. For the drafting bot, the eight decks of a draft all play each other, and a win is credited to the cards that
-  the winner's deck had and the loser's had not.
-- **Choices are compared with the alternatives.** What counts is how the chosen option differs from what the bot would
-  have done on average.
-- **The weights it starts from are believed until games say otherwise** ([`evidence.py`](../src/mtg_learning/evidence.py)).
+- **Credit goes where it belongs** ([`training.py`](../src/mtg_learning/training.py)).
+  The playing bot has an estimate of who is ahead, fitted to life totals, boards, hands and lands
+  ([`win_chance.py`](../src/mtg_learning/win_chance.py)). A choice was good if the bot's chances rose in the next turn
+  or so, and not because the game was won ten turns later. What counts is how the choice differs from what the bot
+  would have done on average.
+  For the drafting bot, the eight decks of a draft all play each other, and a win is credited to the cards that the
+  winner saw and the loser did not. So it learns how good cards are. Its rules about colors, curve and creature count
+  stay as they were set by hand.
+- **The starting weights are believed until games say otherwise** ([`evidence.py`](../src/mtg_learning/evidence.py)).
   All games are added up, and least squares finds the change of weights that best explains what the old weights did not.
-  Changes are pulled towards zero. How hard is settled by testing what one half of the games teaches on the other half.
-  If nothing holds up there, nothing changes.
+  A point of score is worth a different amount of win chance in an attack than in a mulligan, so that is worked out
+  first.
+- **Changes have to hold up.** They are pulled towards zero, and how hard is settled by testing what one half of the
+  games teaches on the other half. If nothing holds up there, nothing changes.
 
 The playing bot learns by playing itself, with a little randomness in its choices so that there is something to compare.
 
