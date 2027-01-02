@@ -9,6 +9,7 @@ unexciting Magic: hit land drops, use mana, attack when it is safe, and do not b
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Iterable
 from typing import Any
 
@@ -22,7 +23,8 @@ Card = dict[str, Any]
 ENOUGH_LANDS = 6
 
 CARDS = {"Draw", "Dig", "DigUntil", "Scry", "Surveil"}
-GROWTH = {"PutCounter", "PutCounterAll", "Token", "Animate", "CopyPermanent"}
+GROWTH = {"PutCounter", "PutCounterAll", "Token", "Animate", "CopyPermanent", "SetState"}
+TRICKS = {"Pump", "PumpAll", "Regenerate"}
 LOSES_LIFE = {"DealDamage", "LoseLife"}
 
 WEIGHTS = {
@@ -46,11 +48,15 @@ WEIGHTS = {
     "mana_used": 1.0,
     "ability_cost": -1.2,
     "gives_up_card": -3.0,
+    "uses_itself_up": -0.5,
     "removal": 2.0,
+    "only_scratches": -1.5,
     "sweeper": 1.5,
     "even_sweeper": -3.0,
     "cards": 1.5,
+    "finds_land": 3.0,
     "growth": 1.5,
+    "strengthens": 3.0,
     "gain_life": 0.5,
     "counter_theirs": 3.0,
     "trick_in_combat": 1.5,
@@ -115,11 +121,15 @@ PHRASES = {
     "mana_used": "it uses {value:.0%} of my available mana",
     "ability_cost": "using an ability costs resources",
     "gives_up_card": "it makes me sacrifice or discard something",
+    "uses_itself_up": "it can only be used once",
     "removal": "it can hit something on my opponent's side",
+    "only_scratches": "its damage is not enough to kill anything right now",
     "sweeper": "it hits more on my opponent's side than on mine",
     "even_sweeper": "it hits at least as much on my side as on my opponent's",
     "cards": "it finds me more cards",
+    "finds_land": "it gets me another land",
     "growth": "it grows my board",
+    "strengthens": "it makes one of my creatures stronger",
     "gain_life": "it gains life",
     "counter_theirs": "it stops what my opponent is casting",
     "trick_in_combat": "it can change this combat",
@@ -276,7 +286,8 @@ def effect(decision: Decision, option: Option) -> Features:
         if kind == "Counter" and theirs:
             return {"counter_theirs": 1.0}
         if targeted and theirs:
-            return {"removal": 1.0}
+            again = option.kind == "activate" and not gives_up(decision, option)
+            return {"removal" if again or not scratches(decision, option) else "only_scratches": 1.0}
         if theirs > mine:
             return {"sweeper" if kind.endswith("All") else "removal": 1.0}
         if theirs:
@@ -287,15 +298,31 @@ def effect(decision: Decision, option: Option) -> Features:
         return {"only_hits_me": 1.0} if targeted or kind.endswith("All") else {}
     if mine == 0 and theirs:
         return {"only_helps_them": 1.0}
+    if data.get("finds_land"):
+        return {"finds_land": 1.0}
     if kind in CARDS:
         return {"cards": 1.0}
     if kind in GROWTH:
         return {"growth": 1.0}
+    if kind == "Attach":
+        # Moving equipment from one creature to another gains nothing.
+        return {} if "attached_to" in option.card else {"strengthens": 1.0}
     if kind == "GainLife":
         return {"gain_life": 1.0}
-    if kind in {"Pump", "PumpAll"}:
+    if kind in TRICKS:
         return {trick_timing(state, option.card): 1.0}
     return {}
+
+
+def scratches(decision: Decision, option: Option) -> bool:
+    """Whether this is damage that kills nothing on the other side, neither a creature nor the player."""
+    damage = option.data.get("damage", 0)
+    if not damage or option.data.get("effect") != "DealDamage":
+        return False
+    opponent = decision.state["opponent"]
+    return damage < opponent["life"] and not any(
+        "Planeswalker" in c.get("type_line", "") or dies_from(damage, c) for c in opponent["battlefield"]
+    )
 
 
 def trick_timing(state: dict[str, Any], card: Card) -> str:
@@ -312,9 +339,18 @@ def trick_timing(state: dict[str, Any], card: Card) -> str:
     return "trick_outside_combat"
 
 
-def gives_up(option: Option) -> Features:
-    cost = option.data.get("cost", "").lower()
-    return {"gives_up_card": 1.0} if "sacrifice" in cost or "discard" in cost else {}
+def gives_up(decision: Decision, option: Option) -> Features:
+    """The price besides mana. Something like a potion is made to be used up; a creature is not."""
+    cost = option.data.get("cost", "")
+    if "discard" in cost.lower():
+        return {"gives_up_card": 1.0}
+    sacrificed = re.search(r"sacrifice (?:an? )?([^,]+)", cost, re.IGNORECASE)
+    if not sacrificed:
+        return {}
+    name = option.card.get("name") if sacrificed[1] == "CARDNAME" else sacrificed[1]
+    mine = decision.state["me"]["battlefield"]
+    used_up = any(c["name"] == name and not c.get("is_creature") for c in mine)
+    return {"uses_itself_up" if used_up else "gives_up_card": 1.0}
 
 
 def priority(decision: Decision, option: Option, picked: tuple[int, ...]) -> Features:
@@ -326,7 +362,7 @@ def priority(decision: Decision, option: Option, picked: tuple[int, ...]) -> Fea
     out = effect(decision, option)
     if state["my_turn"] and state["phase"] in {"UPKEEP", "DRAW"}:
         out["before_main"] = 1.0
-    out |= gives_up(option)
+    out |= gives_up(decision, option)
     if option.kind == "activate":
         out["ability_cost"] = 1.0
         return out
@@ -367,8 +403,12 @@ def lethal(decision: Decision, option: Option) -> Features:
         return {}
     if not card:
         return {"wins_game": 1.0} if damage >= decision.state["opponent"]["life"] else {}
-    dies = damage >= card.get("toughness", 0) - card.get("damage", 0) and not has(card, "Indestructible")
-    return {"kills_target": 1.0} if card.get("is_creature") and dies else {}
+    return {"kills_target": 1.0} if dies_from(damage, card) else {}
+
+
+def dies_from(damage: int, card: Card) -> bool:
+    enough = damage >= card.get("toughness", 0) - card.get("damage", 0)
+    return bool(card.get("is_creature")) and enough and not has(card, "Indestructible")
 
 
 def share(decision: Decision, option: Option, picked: tuple[int, ...]) -> Features:
@@ -390,7 +430,7 @@ def number(decision: Decision, option: Option, picked: tuple[int, ...]) -> Featu
 
 
 def optional_cost(decision: Decision, option: Option, picked: tuple[int, ...]) -> Features:
-    return {"pays_extra": 1.0} | gives_up(option)
+    return {"pays_extra": 1.0} | gives_up(decision, option)
 
 
 def play_or_draw(decision: Decision, option: Option, picked: tuple[int, ...]) -> Features:

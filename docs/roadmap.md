@@ -10,10 +10,11 @@ None of the bots is strong yet. In the order we expect to do them:
    published weights. Use the bulk files only, never the live site, and add them to `THIRD_PARTY_NOTICES.md`.
    The data covers many sets, which is what the split between general and set knowledge needs: fit both parts on
    several sets, then check the general part alone on a set that was left out.
-2. **Our own deck builder.** Forge builds the decks now, so the drafter is judged partly on Forge's taste.
+2. **Our own deck builder.** Forge builds the decks now. The drafter only swaps in cards that it has learned are better
+   ([`deck.py`](../src/mtg_learning/deck.py)), and does not explain the deck yet.
 3. **The remaining decisions.** Move the questions in the "Forge's AI still decides" table in
    [architecture.md](architecture.md) to the bot, the most frequent ones first.
-4. **More games, more sets.** Games are what limits learning: one Forge process plays roughly 10 to 30 a minute. Most of
+4. **More games, more sets.** Games are what limits learning: one Forge process plays about 50 a minute. Most of
    the bot's rules are about things that are the same in every set, and only training on several sets at once can teach
    those.
 5. **A stronger player.** Replace the linear policy with a small network over the same options, trained by self-play
@@ -24,7 +25,7 @@ None of the bots is strong yet. In the order we expect to do them:
 
 ## Measuring honestly
 
-- Play each pair of decks twice with the decks swapped (`mtgl evaluate` does).
+- Play each pair of decks twice with the same shuffles and the players swapped (`mtgl evaluate` does).
 - Report the number of games and the interval, not only the percentage.
 - Report the share of decisions that Forge's AI made for the bot.
 - Once a bot beats Forge's AI without look-ahead, measure it against the one with look-ahead, which is the AI that

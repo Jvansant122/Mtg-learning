@@ -34,6 +34,8 @@ final class Effects {
     private static final Set<String> HARMFUL_AURAS = Set.of("Curse", "GainControl", "KeepTapped");
     /** Names the kind of creature that an aura is good for. It is bad for all others, as with Bonds of Faith. */
     private static final String GOOD_FOR = "AIValid";
+    /** What a search is for, if it can only be a land. */
+    private static final Pattern A_LAND = Pattern.compile("(Land|Plains|Island|Swamp|Mountain|Forest)\\b.*");
     /** Formulas with these words count cards that a player may not be able to see. */
     private static final Pattern HIDDEN_ZONES = Pattern.compile("Library|Hand");
     private static final Set<String> AMOUNTS =
@@ -64,6 +66,9 @@ final class Effects {
             data.addProperty("damage", ability.isDividedAsYouChoose() && ability.getStillToDivide() > 0
                     ? ability.getStillToDivide()
                     : AbilityUtils.calculateAmount(ability.getHostCard(), ability.getParam("NumDmg"), ability));
+        }
+        if (findsLand(ability)) {
+            data.addProperty("finds_land", true);
         }
         if (ability.usesTargeting()) {
             countTargets(data, ability, viewer);
@@ -134,6 +139,13 @@ final class Effects {
     private static boolean keepsTapped(final Card aura) {
         return aura.isAura() && aura.getReplacementEffects().anyMatch(effect ->
                 effect.getMode() == ReplacementType.Untap && effect.getLayer() == ReplacementLayer.CantHappen);
+    }
+
+    /** Whether its owner gets to search for a land, as with Evolving Wilds. */
+    private static boolean findsLand(final SpellAbility ability) {
+        return ability.getApi() == ApiType.ChangeZone && !ability.hasParam("DefinedPlayer")
+                && "Library".equals(ability.getParam("Origin"))
+                && A_LAND.matcher(ability.getParamOrDefault("ChangeType", "")).matches();
     }
 
     /** Whether a later step returns what this one took off the battlefield, as with "exile it, then return it". */

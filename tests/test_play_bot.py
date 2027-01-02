@@ -109,6 +109,50 @@ def why(*plays, **more):
     return [r.text for r in reasons]
 
 
+def test_keeps_a_burn_spell_until_it_kills_something():
+    def burn(their_board, their_life=20):
+        data = {"effect": "DealDamage", "harmful": True, "damage": 2, "targets_mine": 1, "targets_theirs": 2}
+        options = [
+            Option(0, "pass", "pass"),
+            Option(
+                1, "cast", "burn", data=data | {"mana": 1, "card": {"name": "Burn", "type_line": "Instant"}}
+            ),
+        ]
+        return choose(decision("priority", options, state(their_board=their_board, their_life=their_life)))
+
+    assert burn([creature(3, 3)]) == ["pass"]
+    assert burn([creature(3, 3), creature(2, 2)]) == ["burn"]
+    assert burn([creature(3, 3, damage=1)]) == ["burn"]
+    assert burn([], their_life=2) == ["burn"]
+
+
+def test_equips_a_creature_once():
+    def equip(**more):
+        card = {"name": "Sword", "type_line": "Artifact"} | more
+        data = {"effect": "Attach", "harmful": False, "targets_mine": 1, "targets_theirs": 0, "card": card}
+        options = [Option(0, "pass", "pass"), Option(1, "activate", "equip", data=data)]
+        return choose(decision("priority", options, state(my_board=[creature(2, 2)])))
+
+    assert equip() == ["equip"]
+    assert equip(attached_to=4) == ["pass"]
+
+
+def test_uses_up_a_thing_for_a_land_but_not_a_creature():
+    def search(name, cost):
+        board = [creature(1, 1, name="Elf"), {"name": "Map", "type_line": "Artifact", "keywords": []}]
+        data = {"effect": "ChangeZone", "finds_land": True, "cost": cost, "hits_mine": 1, "hits_theirs": 0}
+        options = [
+            Option(0, "pass", "pass"),
+            Option(1, "activate", "search", data=data | {"card": {"name": name}}),
+        ]
+        return choose(decision("priority", options, state(my_board=board)))
+
+    assert search("Map", "{T}, Sacrifice CARDNAME") == ["search"]
+    assert search("Elf", "{T}, Sacrifice a Map") == ["search"]
+    assert search("Elf", "{T}, Sacrifice CARDNAME") == ["pass"]
+    assert search("Map", "Sacrifice a creature") == ["pass"]
+
+
 def test_sweeps_the_board_only_when_that_hurts_the_opponent_more():
     def sweep(mine, theirs):
         return play("wrath", effect="DestroyAll", harmful=True, hits_mine=mine, hits_theirs=theirs)

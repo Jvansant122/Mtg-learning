@@ -56,9 +56,16 @@ def test_only_the_learners_own_decisions_are_watched():
 
 
 def test_credit_goes_to_the_decisions_just_before_the_chances_changed():
-    early, mistake, late = rises([0.5, 0.5, 0.2], 0.0)
+    early, mistake, late = rises([0.5, 0.5, 0.2], [1, 2, 3], 0.0)
     assert mistake < early < 0
     assert late == pytest.approx(-0.2)
+
+
+def test_the_order_of_decisions_in_a_turn_does_not_change_their_credit():
+    """Otherwise whatever does most at once looks best to do first."""
+    small_first, _ = rises([0.5, 0.52, 0.6], [3, 3, 4], 1.0)[:2]
+    big_first, _ = rises([0.5, 0.58, 0.6], [3, 3, 4], 1.0)[:2]
+    assert small_first == pytest.approx(big_first)
 
 
 def test_both_players_see_the_same_game():
@@ -110,9 +117,9 @@ def test_learns_to_play_what_wins():
     games = []
     for number in range(300):
         episode, life = Episode(bot), 10
-        for _ in range(10):
+        for turn in range(1, 11):
             options = [Option(0, "x", "one", data={"good": 1.0}), Option(1, "x", "two", data={"bad": 1.0})]
-            question = decision("x", options, state(my_life=life, their_life=10))
+            question = decision("x", options, state(my_life=life, their_life=10, turn=turn))
             choice = bot.choose(question)
             episode.watch(bot, question, choice)
             life += (1 if choice.picks == (0,) else -1) + chance.choice([-1, 0, 1])

@@ -24,7 +24,8 @@ from .arena import (
 )
 from .baselines import RandomBot, RatingDrafter
 from .contract import Bot
-from .draft import SEATS, build_deck, run_draft
+from .deck import build_deck
+from .draft import SEATS, run_draft
 from .draft_bot import draft_bot
 from .forge import Forge, ForgeError, Seat
 from .play_bot import play_bot
@@ -193,7 +194,8 @@ def run(options: argparse.Namespace) -> None:
     with Forge(Install.default()) as forge, records.Recorder(options.out) as recorder:
         print(f"Drafting {options.set} with {SEATS} seats...")
         seats = run_draft(forge, table, options.set, options.seed, recorder=recorder)
-        mine, theirs = (build_deck(forge, seats[i].pool, options.set, options.seed) for i in (0, 1))
+        mine = build_deck(forge, seats[0].pool, options.set, options.seed, drafter.weights)
+        theirs = build_deck(forge, seats[1].pool, options.set, options.seed)
         print("The bot's deck: " + ", ".join(f"{c['count']} {c['name']}" for c in mine))
         print("Playing...")
         result = forge.play(

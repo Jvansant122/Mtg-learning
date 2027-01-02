@@ -4,6 +4,7 @@ from helpers import OneEngine, creature, land, state
 
 from mtg_learning.arena import (
     CardsSeen,
+    Matchup,
     Score,
     Table,
     matchups,
@@ -42,6 +43,7 @@ def test_each_pair_of_decks_is_played_both_ways_round():
         ("deck 4", "deck 3", 1),
     ]
     assert len({g.seed for g in games}) == 4
+    assert [g.shuffle for g in games] == [10, 10, 12, 12]
 
 
 def test_drafts_again_when_the_decks_run_out():
@@ -58,12 +60,33 @@ def test_the_interval_says_how_little_a_few_games_prove(wins, games, low, high):
     assert win_rate_interval(wins, games) == pytest.approx((low, high), abs=0.01)
 
 
+def matchup(seat, shuffle=1):
+    return Matchup([], [], seat, 0, shuffle, "TST")
+
+
+def test_the_same_cards_on_both_sides_make_a_score_more_certain():
+    """Two players who are alike split every pair of games, so their score can only be even."""
+    alike, lucky = Score(), Score()
+    for pair in range(40):
+        for seat in (0, 1):
+            alike.add(GameResult(pair % 2, 9, "", (0, 0), (), 0, ({}, {})), matchup(seat, pair), 1)
+            lucky.add(
+                GameResult(seat if pair % 2 else 1 - seat, 9, "", (0, 0), (), 0, ({}, {})),
+                matchup(seat, pair),
+                1,
+            )
+    assert alike.rate == lucky.rate == 0.5
+    assert alike.interval() == (0.5, 0.5)
+    assert lucky.interval() == pytest.approx((0.34, 0.66), abs=0.01)
+
+
 def test_a_score_counts_results_from_the_bots_seat():
     score = Score()
     for winner, seat in [(0, 0), (0, 1), (1, 1), (None, 0)]:
         delegated = ({"search": 1}, {}) if seat == 0 else ({}, {"search": 1})
-        score.add(GameResult(winner, 9, "", (0, 0), (), 0, delegated), seat, own_decisions=9)
+        score.add(GameResult(winner, 9, "", (0, 0), (), 0, delegated), matchup(seat), own_decisions=9)
     assert (score.wins, score.losses, score.draws) == (2, 1, 1)
+    assert score.rate == 2.5 / 4
     assert "Forge's AI made 10.0% of this bot's decisions for it: search 4" in score.describe()
 
 

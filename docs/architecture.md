@@ -59,10 +59,12 @@ would take a huge number of games. Three things make a small number go further:
   The playing bot has an estimate of who is ahead, fitted to life totals, boards, hands and lands
   ([`win_chance.py`](../src/mtg_learning/win_chance.py)). A choice was good if the bot's chances rose in the next turn
   or so, and not because the game was won ten turns later. What counts is how the choice differs from what the bot
-  would have done on average.
+  would have done on average. Everything that happens in the same turn counts in full. When credit faded with every
+  choice instead, the bot learned to do first whatever does most, such as casting a creature before playing its land.
   For the drafting bot, the eight decks of a draft all play each other, and a win is credited to the cards that the
-  winner saw and the loser did not. So it learns how good cards are. Its rules about colors, curve and creature count
-  stay as they were set by hand.
+  winner saw and the loser did not. So it learns how good cards are, and that decides its picks, its colors and which
+  cards make the deck ([`deck.py`](../src/mtg_learning/deck.py)). Its rules about curve and creature count stay as they
+  were set by hand.
 - **The starting weights are believed until games say otherwise** ([`evidence.py`](../src/mtg_learning/evidence.py)).
   All games are added up, and least squares finds the change of weights that best explains what the old weights did not.
   A point of score is worth a different amount of win chance in an attack than in a mulligan, so that is worked out

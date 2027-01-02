@@ -71,7 +71,7 @@ def facts(pack_card, pool):
     from mtg_learning.draft import pick_decision
 
     question = pick_decision(0, "TST", 1, len(pool) + 1, [pack_card], pool)
-    return module.features(question, question.options[0], ()).keys()
+    return module.features(module.HAND_SET, question, question.options[0], ()).keys()
 
 
 def test_one_color_is_not_two_main_colors_yet():

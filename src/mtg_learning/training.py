@@ -5,10 +5,10 @@ Both bots learn the same way. Their games become rows of (what was chosen, how t
 `evidence.py` works out which weights the rows speak for and against.
 
 - For playing, a row is one decision: what set the taken option apart from the others on offer, and how
-  much the bot's chance to win rose over the next few decisions (`win_chance.py`).
+  much the bot's chance to win rose in that turn and the next few (`win_chance.py`).
 - For drafting, a row is one game between two drafted decks: how the cards that the players saw differ,
-  and who won. This teaches how good cards are. The bot's rules about colors, curve and creature count
-  stay as they were set by hand.
+  and who won. This teaches how good cards are. The bot's rules about curve and creature count stay as
+  they were set by hand.
 
 What helps in every set ends up in the general weights and what differs in a set's own. That takes
 games from several sets. From one set alone nobody can tell general Magic from that set, so then only
@@ -29,10 +29,12 @@ from .policy import LinearPolicy, Step, softmax
 from .weights import Features, Weights
 from .win_chance import WinChance, facts
 
-#: How fast the credit for a decision fades with every later decision. At 0.9, half is gone after seven,
-#: which is about one turn. Do not choose it by the share of surprises that gets explained: a short credit
-#: makes results less noisy, so it always looks better there.
-CREDIT = 0.9
+#: How much later changes still count towards a decision, for every turn in between. What happens in the same
+#: turn counts in full. If credit faded with every decision, whatever does most at once would look best to do
+#: first, and the bot would learn to cast a creature before it plays its land. Do not choose the number by the
+#: share of surprises that gets explained: a short credit makes results less noisy, so it always looks better
+#: there.
+CREDIT = 0.75
 #: Situations per player and game that the win chance is fitted to. Neighbours in a game are much alike.
 SITUATIONS = 10
 SPELLS = CONTROL + "spells"
@@ -60,6 +62,7 @@ class Episode:
     situations: list[list[float]] = field(default_factory=list)
     choices: list[Features] = field(default_factory=list)
     kinds: list[str] = field(default_factory=list)
+    turns: list[int] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if self.policy.temperature <= 0:
@@ -76,6 +79,7 @@ class Episode:
         self.situations.append(facts(decision.state))
         self.choices.append(row)
         self.kinds.append(decision.kind)
+        self.turns.append(decision.state["turn"])
 
 
 @dataclass(frozen=True)
@@ -87,14 +91,14 @@ class PlayedGame:
     half: int
 
 
-def rises(chances: list[float], result: float) -> list[float]:
-    """How much the chance to win rose after each decision, with later changes counting less and less."""
+def rises(chances: list[float], turns: list[int], result: float) -> list[float]:
+    """How much the chance to win rose after each decision. Changes in later turns count less and less."""
     out = []
-    after, credit = result, 0.0
-    for chance in reversed(chances):
-        credit = after - chance + CREDIT * credit
+    after, later, credit = result, turns[-1] if turns else 0, 0.0
+    for chance, turn in zip(reversed(chances), reversed(turns), strict=True):
+        credit = after - chance + CREDIT ** (later - turn) * credit
         out.append(credit)
-        after = chance
+        after, later = chance, turn
     return out[::-1]
 
 
@@ -121,7 +125,7 @@ class PlayTrainer:
             estimate = self.win_chance[game.set_code]
             for episode, result in game.sides:
                 chances = [estimate(situation) for situation in episode.situations]
-                gains = rises(chances, result)
+                gains = rises(chances, episode.turns, result)
                 for row, kind, rise in zip(episode.choices, episode.kinds, gains, strict=True):
                     if row:
                         self.learner.add(game.set_code, row, rise, game.half, kind)

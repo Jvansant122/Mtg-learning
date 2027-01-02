@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter
+from functools import partial
 from typing import Any
 
 from .contract import Decision, Option
@@ -21,6 +22,8 @@ WANTED_CREATURES = 15
 WANTED_CURVE = {1: 1, 2: 6, 3: 5, 4: 4, 5: 3, 6: 2}
 #: What a card without a rating counts for when the bot looks for its strongest colors.
 ASSUMED_RATING = 50
+#: Cards up to this rating are easy to come by, so they say nothing about which colors are strong.
+REPLACEABLE_RATING = 30
 #: Picks after which the bot treats its two best colors as settled.
 COLORS_SETTLED_AT = 18
 
@@ -36,6 +39,8 @@ WEIGHTS = {
     "too_many_expensive": -0.8,
     "basic_land": -8.0,
 }
+
+HAND_SET = Weights(WEIGHTS)
 
 PHRASES = {
     "rating": "its draft rating is {value:g} out of 10",
@@ -60,13 +65,21 @@ def mana_symbols(card: dict[str, Any]) -> list[set[str]]:
     return [s & COLORS for s in symbols if s & COLORS and not any(part.isdigit() for part in s)]
 
 
-def main_colors(pool: list[dict[str, Any]]) -> set[str]:
-    """The two colors with the most rated strength in the pool."""
+def card_worth(card: dict[str, Any], weights: Weights, set_code: str) -> float:
+    """The points a card is worth in itself. One without a rating counts as an average one."""
+    rated = card if card.get("rating") is not None else card | {"rating": ASSUMED_RATING}
+    return weights.score(card_facts(rated), set_code)
+
+
+def main_colors(pool: list[dict[str, Any]], weights: Weights | None = None, set_code: str = "") -> set[str]:
+    """The two colors with the most strength in the pool, by the hand-set weights if no others are given."""
+    weights = weights or HAND_SET
+    replaceable = weights.score({"rating": REPLACEABLE_RATING / 10}, set_code)
     strength: Counter[str] = Counter()
     for card in pool:
+        above = max(0.0, card_worth(card, weights, set_code) - replaceable)
         for color in card.get("colors", []):
-            rating = card.get("rating")
-            strength[color] += max(0.0, (ASSUMED_RATING if rating is None else rating) - 30)
+            strength[color] += above
     # Sorted by name first, so that equal strengths always give the same answer.
     return {color for color, _ in sorted(sorted(strength.items()), key=lambda item: -item[1])[:2]}
 
@@ -78,7 +91,8 @@ def card_facts(card: dict[str, Any]) -> Features:
     return {CARD + card["name"]: 1.0, "rating": round(max(0.0, card["rating"]) / 10, 2)}
 
 
-def features(decision: Decision, option: Option, picked: tuple[int, ...]) -> Features:
+def features(weights: Weights, decision: Decision, option: Option, picked: tuple[int, ...]) -> Features:
+    """The weights are needed to tell which colors the pool is strong in."""
     card = option.card
     pool: list[dict[str, Any]] = decision.state["pool"]
     settled = min(1.0, len(pool) / COLORS_SETTLED_AT)
@@ -90,7 +104,7 @@ def features(decision: Decision, option: Option, picked: tuple[int, ...]) -> Fea
     if not symbols:
         out["colorless"] = 1.0
     elif pool:
-        mine = main_colors(pool)
+        mine = main_colors(pool, weights, decision.set_code)
         if all(s & mine for s in symbols):
             out["fits_colors"] = round(settled, 2)
         elif len(mine) == 2:
@@ -122,4 +136,6 @@ def draft_bot(
 ) -> LinearPolicy:
     """The drafting bot, with the hand-set weights unless it is given others."""
     weights = weights or Weights(WEIGHTS)
-    return LinearPolicy(name, features, weights, PHRASES, temperature=temperature, seed=seed)
+    return LinearPolicy(
+        name, partial(features, weights), weights, PHRASES, temperature=temperature, seed=seed
+    )

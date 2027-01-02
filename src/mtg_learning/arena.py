@@ -15,11 +15,13 @@ from statistics import mean, stdev
 from typing import TypeVar
 
 from .contract import Bot, Choice, Decision
-from .draft import SEATS, build_deck, run_draft
+from .deck import build_deck
+from .draft import SEATS, run_draft
 from .draft_bot import draft_bot
 from .evidence import Finding
 from .forge import Card, Forge, ForgeError, GameResult, Seat
 from .play_bot import play_bot
+from .policy import LinearPolicy
 from .setup_forge import Install
 from .training import (
     DeckMatch,
@@ -37,6 +39,9 @@ OnChoice = Callable[[Bot, Decision, Choice], None]
 Job = TypeVar("Job")
 Result = TypeVar("Result")
 
+#: From this many pairs of games on, their spread tells how certain a win rate is.
+ENOUGH_PAIRS = 30
+
 
 @dataclass(frozen=True)
 class Matchup:
@@ -45,15 +50,22 @@ class Matchup:
     bot_deck: list[Card]
     opponent_deck: list[Card]
     bot_seat: int
+    #: The bot's own. Differs in every game.
     seed: int
+    #: Decides how the decks are shuffled. In the two games of a pair each deck draws the same cards.
+    shuffle: int
     set_code: str
 
 
 @dataclass
 class Score:
+    """Results of one bot. A draw counts as half a win."""
+
     wins: int = 0
     losses: int = 0
     draws: int = 0
+    #: Points from each pair of games with the same decks and shuffles, one game on each side.
+    pairs: dict[int, list[float]] = field(default_factory=dict)
     #: Decisions the bot made itself, and decisions Forge's AI made for it, by kind.
     own_decisions: int = 0
     delegated: Counter[str] = field(default_factory=Counter)
@@ -63,31 +75,50 @@ class Score:
     def games(self) -> int:
         return self.wins + self.losses + self.draws
 
-    def add(self, result: GameResult, bot_seat: int, own_decisions: int) -> None:
+    def add(self, result: GameResult, matchup: Matchup, own_decisions: int) -> None:
+        bot_seat = matchup.bot_seat
         if result.winner is None:
             self.draws += 1
         elif result.winner == bot_seat:
             self.wins += 1
         else:
             self.losses += 1
+        points = 0.5 if result.winner is None else float(result.winner == bot_seat)
+        self.pairs.setdefault(matchup.shuffle, []).append(points)
         self.own_decisions += own_decisions
         self.delegated.update(result.delegated[bot_seat])
         self.notices += result.notices
 
+    @property
+    def rate(self) -> float:
+        return (self.wins + self.draws / 2) / max(1, self.games)
+
+    def interval(self) -> tuple[float, float]:
+        """How far off the win rate can be.
+
+        With the same cards on both sides much of the luck cancels out, so pairs say more than as many
+        games would on their own. It takes a fair number of pairs to see how much more.
+        """
+        both = [mean(points) for points in self.pairs.values() if len(points) == 2]
+        if len(both) < ENOUGH_PAIRS:
+            return win_rate_interval(self.wins + self.draws / 2, self.games)
+        low, high = mean_interval(both)
+        return max(0.0, low), min(1.0, high)
+
     def describe(self) -> str:
-        low, high = win_rate_interval(self.wins, self.games)
+        low, high = self.interval()
         made_by_ai = sum(self.delegated.values())
         share = made_by_ai / max(1, made_by_ai + self.own_decisions)
         lines = [
             f"{self.wins} wins, {self.losses} losses, {self.draws} draws in {self.games} games",
-            f"win rate {self.wins / max(1, self.games):.0%} (95% interval {low:.0%} to {high:.0%})",
+            f"win rate {self.rate:.1%} (95% interval {low:.1%} to {high:.1%})",
             f"Forge's AI made {share:.1%} of this bot's decisions for it"
             + (f": {', '.join(f'{k} {n}' for k, n in self.delegated.most_common(4))}" if made_by_ai else ""),
         ]
         return "\n".join(lines)
 
 
-def win_rate_interval(wins: int, games: int) -> tuple[float, float]:
+def win_rate_interval(wins: float, games: int) -> tuple[float, float]:
     """The Wilson 95% interval: how far off a win rate from this few games can be."""
     if games == 0:
         return 0.0, 1.0
@@ -192,9 +223,10 @@ def tables(set_code: str, games: int, seed: int) -> Iterator[Table]:
 
 
 def matchups(forge: Forge, table: Table) -> list[Matchup]:
-    """Drafts decks, then has each pair of decks play twice with the decks swapped.
+    """Drafts decks, then has each pair of decks play twice with the players swapped.
 
-    Swapping takes the decks' strength out of the comparison: what is left is the play.
+    Both games use the same shuffles. Swapping takes the decks' strength and much of the luck out of the
+    comparison: what is left is the play.
     """
     seats = run_draft(forge, [draft_bot() for _ in range(SEATS)], table.set_code, table.seed)
     pairs = (table.games + 1) // 2
@@ -202,7 +234,8 @@ def matchups(forge: Forge, table: Table) -> list[Matchup]:
     games = []
     for one, two in zip(decks[::2], decks[1::2], strict=True):
         for bot_seat, (mine, theirs) in enumerate(((one, two), (two, one))):
-            games.append(Matchup(mine, theirs, bot_seat, table.seed + len(games), table.set_code))
+            seed = table.seed + len(games)
+            games.append(Matchup(mine, theirs, bot_seat, seed, seed - bot_seat, table.set_code))
     return games[: table.games]
 
 
@@ -225,7 +258,7 @@ def play_matchup(
     mine = Seat(f"{bot.name} (tested)", matchup.bot_deck, bot)
     theirs = Seat(opponent.name if opponent else "forge-ai", matchup.opponent_deck, opponent)
     seats = [mine, theirs] if matchup.bot_seat == 0 else [theirs, mine]
-    return forge.play(seats, matchup.seed, set_code=matchup.set_code, on_choice=watch), made
+    return forge.play(seats, matchup.shuffle, set_code=matchup.set_code, on_choice=watch), made
 
 
 def evaluate(
@@ -234,17 +267,17 @@ def evaluate(
     """Plays `games` games and yields the score so far after each. Without an opponent, Forge's AI plays."""
     score = Score()
 
-    def play(forge: Forge, table: Table) -> list[tuple[GameResult, int, int]]:
+    def play(forge: Forge, table: Table) -> list[tuple[GameResult, Matchup, int]]:
         played = []
         for job in matchups(forge, table):
             opponent = make_opponent(job.seed + 1) if make_opponent else None
             result, made = play_matchup(forge, job, make_bot(job.seed), opponent)
-            played.append((result, job.bot_seat, made))
+            played.append((result, job, made))
         return played
 
     for played in engines.each(tables(set_code, games, seed), play):
-        for result, bot_seat, made in played:
-            score.add(result, bot_seat, made)
+        for result, job, made in played:
+            score.add(result, job, made)
         yield score
 
 
@@ -279,7 +312,9 @@ def train_play(
         table, half = job
         # A copy, because the weights may be updated while these games are going on.
         weights = trainer.weights.copy()
-        return [play_one(forge, weights, matchup, half) for matchup in matchups(forge, table)]
+        # Shuffled anew for every game, because there is more to learn from games that differ.
+        games = [replace(matchup, shuffle=matchup.seed) for matchup in matchups(forge, table)]
+        return [play_one(forge, weights, game, half) for game in games]
 
     def play_one(forge: Forge, weights: Weights, job: Matchup, half: int) -> PlayedGame:
         def learner(number: int) -> Episode:
@@ -339,7 +374,7 @@ def train_draft(
             draft_bot(weights, temperature=temperature, seed=SEATS * number + seat) for seat in range(SEATS)
         ]
         seats = run_draft(forge, table, set_code, number)
-        decks = [build_deck(forge, seat.pool, set_code, number) for seat in seats]
+        decks = [build_deck(forge, seat.pool, set_code, number, weights) for seat in seats]
         matches = []
         for game, (one, other) in enumerate(combinations(range(SEATS), 2)):
             if game % 2:
@@ -409,7 +444,12 @@ def play_decks(
 
 
 def compare_drafters(
-    engines: Engines, drafters: list[Bot], make_pilot: MakeBot | None, set_code: str, drafts: int, seed: int
+    engines: Engines,
+    drafters: list[LinearPolicy],
+    make_pilot: MakeBot | None,
+    set_code: str,
+    drafts: int,
+    seed: int,
 ) -> Iterator[list[float]]:
     """Gives each drafter the same seat in the same drafts, and yields their deck strengths per draft.
 
@@ -422,7 +462,9 @@ def compare_drafters(
     return engines.each(range(seed, seed + drafts), draft)
 
 
-def deck_strength(forge: Forge, drafter: Bot, make_pilot: MakeBot | None, set_code: str, seed: int) -> float:
+def deck_strength(
+    forge: Forge, drafter: LinearPolicy, make_pilot: MakeBot | None, set_code: str, seed: int
+) -> float:
     """Drafts in seat one and plays that deck against the seven others: the share of games it wins.
 
     The same kind of pilot plays both sides, so that this measures the deck and not the play.
@@ -430,7 +472,8 @@ def deck_strength(forge: Forge, drafter: Bot, make_pilot: MakeBot | None, set_co
     """
     table = [drafter, *(draft_bot() for _ in range(SEATS - 1))]
     seats = run_draft(forge, table, set_code, seed)
-    mine, *others = [build_deck(forge, seat.pool, set_code, seed) for seat in seats]
+    mine = build_deck(forge, seats[0].pool, set_code, seed, drafter.weights)
+    others = [build_deck(forge, seat.pool, set_code, seed) for seat in seats[1:]]
     return mean(
         play_decks(forge, mine, theirs, make_pilot, set_code, 100 * seed + game)
         for game, theirs in enumerate(others)

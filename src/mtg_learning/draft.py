@@ -7,7 +7,6 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from .contract import Bot, Choice, Decision, Option
-from .draft_bot import main_colors
 from .forge import Card, Forge
 from .records import Recorder
 
@@ -64,8 +63,3 @@ def run_draft(
                 seat.pool.append(pack.pop(choice.picks[0]))
             packs = [packs[(number - step) % len(seats)] for number in range(len(seats))]
     return seats
-
-
-def build_deck(forge: Forge, pool: list[Card], set_code: str, seed: int) -> list[Card]:
-    """A 40-card deck in the pool's two strongest colors. Forge picks the cards for now."""
-    return forge.build_deck(pool, sorted(main_colors(pool)), set_code, seed)

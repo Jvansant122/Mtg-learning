@@ -11,10 +11,11 @@ from collections import Counter
 import pytest
 from helpers import OneEngine
 
-from mtg_learning.arena import train_play
+from mtg_learning.arena import Matchup, play_matchup, train_play
 from mtg_learning.baselines import RandomBot
 from mtg_learning.contract import Bot, Choice, Decision, Explanation
-from mtg_learning.draft import build_deck, run_draft
+from mtg_learning.deck import build_deck
+from mtg_learning.draft import run_draft
 from mtg_learning.draft_bot import draft_bot
 from mtg_learning.forge import Forge, ForgeError, Seat
 from mtg_learning.play_bot import WEIGHTS, play_bot
@@ -213,6 +214,14 @@ def test_divided_damage_goes_where_the_bot_says(forge):
     assert killed
 
 
+def test_players_who_swap_places_are_dealt_the_same_cards(forge, decks):
+    """So two players who decide alike win equally often, and what is left of a score is the play."""
+    one, two = decks[:2]
+    pair = [Matchup(one, two, 0, 1, 5, "FDN"), Matchup(two, one, 1, 2, 5, "FDN")]
+    first, second = (play_matchup(forge, game, play_bot(), play_bot())[0] for game in pair)
+    assert (first.winner, first.turns, first.life) == (second.winner, second.turns, second.life)
+
+
 def test_auras_go_to_the_side_they_are_good_for(forge):
     """Claustrophobia keeps a creature tapped. Bonds of Faith helps Humans and holds back everyone else."""
     spells = deck(Island=8, Plains=8, Claustrophobia=8, Bonds_of_Faith=8, Elite_Vanguard=8)
@@ -225,6 +234,15 @@ def test_auras_go_to_the_side_they_are_good_for(forge):
             sides[source].add((card["name"], decision.option(choice.picks[0]).data["harmful"]))
     assert sides["Claustrophobia"] == {("Grizzly Bears", True)}
     assert sides["Bonds of Faith"] <= {("Grizzly Bears", True), ("Elite Vanguard", False)}
+
+
+def test_lands_that_fetch_other_lands_are_used(forge):
+    wilds, offered, used = deck(Forest=12, Evolving_Wilds=8, Grizzly_Bears=20), 0, 0
+    for decision, choice, _ in watch_bots(forge, wilds, deck(Forest=18, Grizzly_Bears=22), range(3)):
+        fetches = {o.id for o in decision.options if o.data.get("finds_land")}
+        offered += bool(fetches)
+        used += bool(fetches & set(choice.picks))
+    assert used > offered / 2
 
 
 def test_an_optional_ability_is_declined_when_it_only_hurts_its_owner(forge):
