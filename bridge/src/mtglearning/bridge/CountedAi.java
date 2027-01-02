@@ -6,6 +6,7 @@ package mtglearning.bridge;
 import com.google.common.collect.ListMultimap;
 
 import forge.LobbyPlayer;
+import forge.ai.AiCache;
 import forge.ai.PlayerControllerAi;
 import forge.card.ColorSet;
 import forge.card.ICardFace;
@@ -65,6 +66,11 @@ abstract class CountedAi extends PlayerControllerAi {
     }
 
     final <T> T withAi(final Supplier<T> decision) {
+        if (aiDepth == 0) {
+            // Forge keeps what its AI works out in one global cache, and empties that only when the AI looks for a
+            // play. Without this, answers would be out of date, and every game would stay in memory.
+            AiCache.clear();
+        }
         aiDepth++;
         try {
             return decision.get();

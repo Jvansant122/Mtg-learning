@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import json
+import shutil
+import subprocess
 from collections import Counter
 
 import pytest
@@ -115,6 +117,19 @@ def test_bots_never_see_hidden_cards(forge, decks):
     ever_shown = [set(), set()]
     forge.play([Seat("a", decks[0], Eager(seed=1)), Seat("b", decks[1], Eager(seed=2))], 3, on_choice=watch)
     assert len(seen) > 20
+
+
+@pytest.mark.skipif(shutil.which("jcmd") is None, reason="needs jcmd, which comes with the JDK")
+def test_finished_games_do_not_stay_in_memory(forge, decks):
+    """A few dozen of them would fill it. With bots in both seats, Forge's AI does not clean up by itself."""
+    for seed in range(4):
+        forge.play([Seat("a", decks[0], play_bot()), Seat("b", decks[1], play_bot())], seed, max_turns=12)
+    look = ["jcmd", str(forge._process.pid), "GC.class_histogram"]
+    in_memory = subprocess.run(look, capture_output=True, text=True, check=True).stdout
+    games = [
+        int(line.split()[1]) for line in in_memory.splitlines() if line.split()[-1:] == ["forge.game.Game"]
+    ]
+    assert sum(games) <= 1
 
 
 @pytest.mark.parametrize("bot", [play_bot(), None], ids=["bot", "forge-ai"])
