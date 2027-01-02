@@ -112,6 +112,7 @@ class Engines:
 
     def __init__(self, install: Install, count: int) -> None:
         self._install = install
+        self._count = count
         self._all: list[Forge] = []
         self._free: queue.Queue[Forge] = queue.Queue()
         self._closed = False
@@ -146,14 +147,13 @@ class Engines:
             finally:
                 self._free.put(forge)
 
-        workers = self._free.qsize()
-        pool = ThreadPoolExecutor(workers)
+        pool = ThreadPoolExecutor(self._count)
         running: set[Future[Result]] = set()
         try:
             for job in jobs:
                 running.add(pool.submit(run, job))
                 # One job is enough to have waiting. Later ones may depend on what these teach.
-                if len(running) > workers:
+                if len(running) > self._count:
                     done, running = wait(running, return_when=FIRST_COMPLETED)
                     for one in done:
                         yield one.result()

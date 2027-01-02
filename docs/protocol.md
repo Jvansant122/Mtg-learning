@@ -41,7 +41,7 @@ sometimes `group`; at most one option may be picked from each group. Python adds
 | `mode` | one mode at a time | `cost` of the mode, *effect* |
 | `number` | X | `value`, *effect* |
 | `cost`, `optional_cost` | how to pay, and extras such as kicker | `cost` (extras only), *effect* |
-| `confirm` | yes or no | `ability`, *effect* |
+| `confirm` | yes or no | `ability`, *effect* (counting only the targets already chosen) |
 | `either` | one of two things, such as top or bottom | `ability`, *effect* |
 | `discard`, `sacrifice`, `tap` | cards to lose, or to tap for a cost | `card`, `mine`, `source` |
 | `scry`, `surveil` | cards to move off the top | `card`, `mine` |
@@ -53,7 +53,7 @@ sometimes `group`; at most one option may be picked from each group. Python adds
 the Adventure half of a creature card.
 
 *Effect* stands for `source`, `effect` (Forge's name for it, such as `DealDamage`), `harmful` (bad for whatever it
-hits), and where they apply `damage`, `targets_mine` and `targets_theirs` (how many things it could target on each side),
+hits, and for `target` and `share` bad for this target in particular), and where they apply `damage`, `targets_mine` and `targets_theirs` (how many things it could target on each side),
 or for effects without targets `hits_mine` and `hits_theirs` (how many it affects). `damage` is absent when it depends on
 cards that a player may not see.
 

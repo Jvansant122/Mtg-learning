@@ -386,6 +386,7 @@ final class ExternalController extends CountedAi {
         }
         data.addProperty("mine", Effects.belongsTo(target, player));
         Effects.describe(data, ability, player);
+        data.addProperty("harmful", Effects.harmful(ability, target));
     }
 
     @Override
@@ -582,6 +583,7 @@ final class ExternalController extends CountedAi {
             question.option(answer, answer ? "yes" : "no", answer ? "Yes" : "No", null, data -> {
                 data.addProperty("ability", String.valueOf(ability));
                 Effects.describe(data, ability, player);
+                Effects.describeChosenTargets(data, ability, player);
             });
         }
         return question.askOne();

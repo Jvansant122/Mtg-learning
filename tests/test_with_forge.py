@@ -213,6 +213,32 @@ def test_divided_damage_goes_where_the_bot_says(forge):
     assert killed
 
 
+def test_auras_go_to_the_side_they_are_good_for(forge):
+    """Claustrophobia keeps a creature tapped. Bonds of Faith helps Humans and holds back everyone else."""
+    spells = deck(Island=8, Plains=8, Claustrophobia=8, Bonds_of_Faith=8, Elite_Vanguard=8)
+    bears = deck(Forest=18, Grizzly_Bears=22)
+    sides = {"Claustrophobia": set(), "Bonds of Faith": set()}
+    for decision, choice, _ in watch_bots(forge, spells, bears, range(4)):
+        if decision.kind == "target":
+            card = decision.option(choice.picks[0]).card
+            source = decision.option(choice.picks[0]).data["source"]
+            sides[source].add((card["name"], decision.option(choice.picks[0]).data["harmful"]))
+    assert sides["Claustrophobia"] == {("Grizzly Bears", True)}
+    assert sides["Bonds of Faith"] <= {("Grizzly Bears", True), ("Elite Vanguard", False)}
+
+
+def test_an_optional_ability_is_declined_when_it_only_hurts_its_owner(forge):
+    """Geistcatcher's Rig may deal 4 damage to a creature with flying, and here only its owner has any."""
+    rigs = deck(Island=20, **{"Geistcatcher's Rig": 10}, Wind_Drake=10)
+    answers = [
+        (decision.options[0].data["targets_mine"], decision.option(choice.picks[0]).kind)
+        for decision, choice, _ in watch_bots(forge, rigs, deck(Forest=40), range(4))
+        if decision.kind == "confirm" and decision.options[0].data["source"] == "Geistcatcher's Rig"
+    ]
+    assert answers
+    assert set(answers) == {(1, "no")}
+
+
 def test_an_amount_that_gives_away_a_hidden_card_is_left_out(forge):
     """Riddle of Lightning deals damage equal to the mana value of a card nobody has seen yet."""
     riddle, bears = deck(Mountain=24, Riddle_of_Lightning=16), deck(Forest=20, Grizzly_Bears=20)

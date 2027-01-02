@@ -10,6 +10,8 @@ import forge.game.ability.AbilityUtils;
 import forge.game.ability.ApiType;
 import forge.game.card.Card;
 import forge.game.player.Player;
+import forge.game.replacement.ReplacementLayer;
+import forge.game.replacement.ReplacementType;
 import forge.game.spellability.SpellAbility;
 import forge.game.spellability.SpellAbilityStackInstance;
 import forge.game.zone.ZoneType;
@@ -30,6 +32,8 @@ final class Effects {
             ApiType.LoseLife, ApiType.Mill, ApiType.Sacrifice, ApiType.SacrificeAll, ApiType.GainControl,
             ApiType.Poison, ApiType.Debuff, ApiType.Goad, ApiType.MustBlock);
     private static final Set<String> HARMFUL_AURAS = Set.of("Curse", "GainControl", "KeepTapped");
+    /** Names the kind of creature that an aura is good for. It is bad for all others, as with Bonds of Faith. */
+    private static final String GOOD_FOR = "AIValid";
     /** Formulas with these words count cards that a player may not be able to see. */
     private static final Pattern HIDDEN_ZONES = Pattern.compile("Library|Hand");
     private static final Set<String> AMOUNTS =
@@ -104,7 +108,8 @@ final class Effects {
             return true;
         }
         return switch (api) {
-            case Attach -> HARMFUL_AURAS.contains(ability.getParamOrDefault("AILogic", ""));
+            case Attach -> HARMFUL_AURAS.contains(ability.getParamOrDefault("AILogic", ""))
+                    || ability.hasParam(GOOD_FOR) || keepsTapped(ability.getHostCard());
             case Pump, PumpAll -> ability.getParamOrDefault("NumAtt", "").startsWith("-")
                     || ability.getParamOrDefault("NumDef", "").startsWith("-");
             case ChangeZone, ChangeZoneAll -> ability.getParamOrDefault("Origin", "").contains("Battlefield")
@@ -114,6 +119,21 @@ final class Effects {
                     Set.of("M1M1", "STUN").contains(ability.getParamOrDefault("CounterType", ""));
             default -> false;
         };
+    }
+
+    /** Whether an ability is bad for this target in particular. */
+    static boolean harmful(final SpellAbility ability, final GameObject target) {
+        if (ability.getApi() == ApiType.Attach && ability.hasParam(GOOD_FOR) && target instanceof Card card) {
+            return !card.isValid(ability.getParam(GOOD_FOR), ability.getActivatingPlayer(), ability.getHostCard(),
+                    ability);
+        }
+        return harmful(ability);
+    }
+
+    /** Whether an aura keeps its creature from untapping. Forge's scripts do not mark those as harmful. */
+    private static boolean keepsTapped(final Card aura) {
+        return aura.isAura() && aura.getReplacementEffects().anyMatch(effect ->
+                effect.getMode() == ReplacementType.Untap && effect.getLayer() == ReplacementLayer.CantHappen);
     }
 
     /** Whether a later step returns what this one took off the battlefield, as with "exile it, then return it". */
@@ -156,6 +176,13 @@ final class Effects {
 
     private static void countTargets(final JsonObject data, final SpellAbility ability, final Player viewer) {
         count(data, "targets", candidates(ability), viewer);
+    }
+
+    /** "You may" is asked after the targets are chosen, so by then only those count. */
+    static void describeChosenTargets(final JsonObject data, final SpellAbility ability, final Player viewer) {
+        if (ability.usesTargeting() && !ability.getTargets().isEmpty()) {
+            count(data, "targets", ability.getTargets(), viewer);
+        }
     }
 
     private static void count(final JsonObject data, final String what, final List<GameObject> things,

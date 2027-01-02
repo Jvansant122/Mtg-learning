@@ -398,7 +398,15 @@ def play_or_draw(decision: Decision, option: Option, picked: tuple[int, ...]) ->
 
 
 def confirm(decision: Decision, option: Option, picked: tuple[int, ...]) -> Features:
-    return {"say_yes": 1.0} if option.kind == "yes" else {}
+    if option.kind != "yes":
+        return {}
+    harmful, mine, theirs = (option.data.get(k, 0) for k in ("harmful", "targets_mine", "targets_theirs"))
+    out: Features = {"say_yes": 1.0}
+    if harmful and mine and not theirs:
+        out["only_hits_me"] = 1.0
+    elif not harmful and theirs and not mine:
+        out["only_helps_them"] = 1.0
+    return out
 
 
 def attack(decision: Decision, option: Option, picked: tuple[int, ...]) -> Features:
